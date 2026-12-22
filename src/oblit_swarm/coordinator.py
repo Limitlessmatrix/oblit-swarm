@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,14 +13,30 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from oblit_swarm import __version__
+from oblit_swarm.crypto import verify_object
 from oblit_swarm.research_flows import REPORT_HEADERS
 from oblit_swarm.spec import OblitStudy
-from oblit_swarm.store import CoordinatorStore
+from oblit_swarm.store import WORKER_REQUEST_SIG_DOMAIN, CoordinatorStore
 
+MAX_REQUEST_AGE_SECONDS = 600
 DEFAULT_MAX_BLOB_BYTES = 32 * 1024**3
 
 
-class WorkerRegisterRequest(BaseModel):
+class SignedWorkerRequest(BaseModel):
+    """Request that must prove possession of the worker's Ed25519 device key."""
+
+    issued_at: int
+    signature: str
+
+    def verify(self, action: str, pubkey: str) -> None:
+        if abs(time.time() - self.issued_at) > MAX_REQUEST_AGE_SECONDS:
+            raise HTTPException(status_code=401, detail="worker request expired; check the system clock")
+        payload = {"action": action, **self.model_dump(mode="json", exclude={"signature"})}
+        if not verify_object(pubkey, self.signature, WORKER_REQUEST_SIG_DOMAIN, payload):
+            raise HTTPException(status_code=401, detail="invalid worker request signature")
+
+
+class WorkerRegisterRequest(SignedWorkerRequest):
     pubkey: str
     host_id: str
     display_name: str
@@ -27,7 +44,7 @@ class WorkerRegisterRequest(BaseModel):
     limits: dict[str, Any] = Field(default_factory=dict)
 
 
-class WorkerPollRequest(BaseModel):
+class WorkerPollRequest(SignedWorkerRequest):
     study_id: str
     worker_id: str
     limits: dict[str, Any]
@@ -148,6 +165,7 @@ def create_coordinator_app(
 
     @app.post("/v1/workers/register")
     def register_worker(req: WorkerRegisterRequest) -> dict[str, Any]:
+        req.verify("register", req.pubkey)
         try:
             return store.register_worker(
                 pubkey=req.pubkey,
@@ -162,6 +180,7 @@ def create_coordinator_app(
     @app.post("/v1/workers/poll")
     def poll_work(req: WorkerPollRequest) -> dict[str, Any]:
         try:
+            req.verify("poll", store.get_worker_pubkey(req.worker_id))
             task = store.claim_next_task(
                 study_id=req.study_id,
                 worker_id=req.worker_id,

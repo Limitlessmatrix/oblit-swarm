@@ -18,6 +18,7 @@ from oblit_swarm.research_flows import generate_study_report, suggest_bayesian_w
 from oblit_swarm.spec import OblitStudy, verify_study
 
 RECEIPT_SIG_DOMAIN = "oblit.receipt.v1"
+WORKER_REQUEST_SIG_DOMAIN = "oblit.worker-request.v1"
 _PUBKEY_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -156,6 +157,13 @@ class CoordinatorStore:
             )
             con.execute("COMMIT")
         return {"worker_id": worker_id, "admitted": True}
+
+    def get_worker_pubkey(self, worker_id: str) -> str:
+        with self._connect() as con:
+            row = con.execute("SELECT pubkey FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unregistered worker: {worker_id}")
+        return row["pubkey"]
 
     def reap_stale_leases(self, now: float | None = None) -> int:
         """Expire leases whose heartbeat stopped, returning those tasks to pending."""
@@ -734,7 +742,6 @@ class CoordinatorStore:
             "receipts": receipt_count,
             "active_leases": [
                 {
-                    "lease_id": l["lease_id"],
                     "task_id": l["task_id"],
                     "worker_id": l["worker_id"],
                     "host_id": l["host_id"],

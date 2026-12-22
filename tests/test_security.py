@@ -125,6 +125,35 @@ def test_disputed_task_keeps_accepting_tie_breakers(tmp_path: Path) -> None:
 # --- coordinator HTTP surface ---------------------------------------------
 
 
+def test_worker_requests_require_the_device_key(tmp_path: Path) -> None:
+    app = create_coordinator_app(tmp_path / "c")
+    client = TestClient(app)
+    study = _study()
+    app.state.store.register_study(study)
+    worker = SwarmWorker(study, state_dir=tmp_path / "w", limits=ResourceLimits.from_dict(LIMITS), host_id="victim")
+    worker._active_tracker = ""
+    worker.register(client)
+    lease = app.state.store.claim_next_task(study_id=study.study_id, worker_id=worker.worker_id, limits=LIMITS)
+    assert lease is not None
+
+    # Polling as somebody else used to revoke their active lease and take over the assignment.
+    body = {"study_id": study.study_id, "worker_id": worker.worker_id, "limits": LIMITS}
+    assert client.post("/v1/workers/poll", json=body).status_code in (401, 422)
+    forged = worker.sign_request("poll", body)
+    forged["signature"] = KeyPair.generate().sign_object("x", body)
+    assert client.post("/v1/workers/poll", json=forged).status_code == 401
+    stale = worker.sign_request("poll", {**body, "cached_shards": []}, issued_at=int(time.time()) - 86_400)
+    assert client.post("/v1/workers/poll", json=stale).status_code == 401
+    assert app.state.store.heartbeat(lease["lease_id"], progress_pct=5.0) is True
+
+    # Re-registering a public key without holding it used to rewrite its host_id.
+    reg = {"pubkey": worker.keypair.public_hex, "host_id": "evil", "display_name": "evil", "capabilities": {}, "limits": {}}
+    assert client.post("/v1/workers/register", json=reg).status_code in (401, 422)
+
+    # The lease id authorizes heartbeat and release, so public status must not reveal it.
+    assert lease["lease_id"] not in client.get(f"/v1/studies/{study.study_id}/status").text
+
+
 def test_register_rejects_malformed_pubkey(tmp_path: Path) -> None:
     store = CoordinatorStore(tmp_path / "c")
     with pytest.raises(ValueError, match="pubkey"):

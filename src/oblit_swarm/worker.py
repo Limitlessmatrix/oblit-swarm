@@ -30,7 +30,7 @@ from oblit_swarm.science import (
 from oblit_swarm.shard_cache import ShardCache
 from oblit_swarm.spec import OblitStudy, load_oblit, require_path_component
 from oblit_swarm.stage import load_local_tokenizer
-from oblit_swarm.store import RECEIPT_SIG_DOMAIN
+from oblit_swarm.store import RECEIPT_SIG_DOMAIN, WORKER_REQUEST_SIG_DOMAIN
 
 
 class SwarmWorker:
@@ -182,6 +182,12 @@ class SwarmWorker:
             return "cuda:0"
         return "cpu"
 
+    def sign_request(self, action: str, body: dict[str, Any], *, issued_at: int | None = None) -> dict[str, Any]:
+        """Add a timestamp and device-key signature so nobody else can act as this worker."""
+        signed = {**body, "issued_at": int(time.time()) if issued_at is None else issued_at}
+        signature = self.keypair.sign_object(WORKER_REQUEST_SIG_DOMAIN, {"action": action, **signed})
+        return {**signed, "signature": signature}
+
     def _export_dir(self, winner: str) -> Path:
         return self.export_root / f"{self.study.study_id[7:19]}-{require_path_component(winner, 'winner method')}"
 
@@ -190,13 +196,16 @@ class SwarmWorker:
         tracker = self._select_tracker(client)
         resp = client.post(
             f"{tracker}/v1/workers/register",
-            json={
-                "pubkey": self.keypair.public_hex,
-                "host_id": self.host_id,
-                "display_name": self.display_name,
-                "capabilities": self.capabilities,
-                "limits": self.limits.to_dict(),
-            },
+            json=self.sign_request(
+                "register",
+                {
+                    "pubkey": self.keypair.public_hex,
+                    "host_id": self.host_id,
+                    "display_name": self.display_name,
+                    "capabilities": self.capabilities,
+                    "limits": self.limits.to_dict(),
+                },
+            ),
         )
         resp.raise_for_status()
 
@@ -205,12 +214,15 @@ class SwarmWorker:
         apply_runtime_limits(self.limits)
         poll = client.post(
             f"{self._tracker_url()}/v1/workers/poll",
-            json={
-                "study_id": self.study.study_id,
-                "worker_id": self.worker_id,
-                "limits": self.limits.to_dict(),
-                "cached_shards": self.cache.list_cached_filenames(self.study),
-            },
+            json=self.sign_request(
+                "poll",
+                {
+                    "study_id": self.study.study_id,
+                    "worker_id": self.worker_id,
+                    "limits": self.limits.to_dict(),
+                    "cached_shards": self.cache.list_cached_filenames(self.study),
+                },
+            ),
         )
         poll.raise_for_status()
         assignment = poll.json().get("assignment")
