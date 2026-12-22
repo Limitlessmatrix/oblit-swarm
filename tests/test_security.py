@@ -286,6 +286,7 @@ def test_worker_refuses_to_sign_a_digest_it_did_not_compute(tmp_path: Path, monk
     study = _study()
     w = SwarmWorker(study, state_dir=tmp_path / "w")
     monkeypatch.setattr(w, "_execute_assignment", lambda *a: (b"honest output", {}))
+    monkeypatch.setattr(w, "_check_assignment", lambda assignment: None)
     submitted: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:

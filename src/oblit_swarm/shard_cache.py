@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import ssl
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,10 +27,31 @@ TOKENIZER_FILENAMES = (
 )
 
 
+def _is_hugging_face(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "https" and parts.hostname == "huggingface.co"
+
+
+def tls_context(ca_cert: str | bool) -> ssl.SSLContext | bool:
+    """Trust a private CA in addition to the public ones, not instead of them."""
+    if isinstance(ca_cert, bool):
+        return ca_cert
+    ctx = httpx.create_ssl_context()
+    ctx.load_verify_locations(cafile=ca_cert)
+    return ctx
+
+
+def _download_client(url: str, ca_cert: str | bool, timeout: httpx.Timeout) -> httpx.Client:
+    """Hugging Face redirects to its storage hosts. Other hosts must serve files themselves, so that a
+    mirror cannot send participants to addresses that are not in the study."""
+    if _is_hugging_face(url):
+        return httpx.Client(timeout=timeout, follow_redirects=True)
+    return httpx.Client(timeout=timeout, follow_redirects=False, verify=tls_context(ca_cert))
+
+
 def _auth_headers(url: str, hf_token: str | None) -> dict[str, str]:
     """Attach the participant's HF token only to huggingface.co, never to manifest-supplied hosts."""
-    parts = urlsplit(url)
-    if hf_token and parts.scheme == "https" and parts.hostname == "huggingface.co":
+    if hf_token and _is_hugging_face(url):
         return {"Authorization": f"Bearer {hf_token}"}
     return {}
 
@@ -84,7 +106,7 @@ class ShardCache:
                 urls.append(f"{HF_RESOLVE_BASE}/{study.spec.model.repo}/resolve/{study.spec.model.revision}/{fn}")
             for url in urls:
                 try:
-                    with httpx.Client(timeout=httpx.Timeout(10.0, read=30.0), follow_redirects=True, verify=ca_cert) as client:
+                    with _download_client(url, ca_cert, httpx.Timeout(10.0, read=30.0)) as client:
                         content = _get_bounded(client, url, _auth_headers(url, hf_token), MAX_TOKENIZER_FILE_BYTES)
                         if content:
                             dst.write_bytes(content)
@@ -107,17 +129,16 @@ class ShardCache:
         return hits
 
     def total_bytes(self) -> int:
-        total = 0
-        for p in self.root.rglob("*.safetensors"):
-            if p.is_file():
-                total += p.stat().st_size
-        return total
+        return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
 
     def enforce_budget(self, incoming_bytes: int, *, protected: set[Path] | None = None) -> None:
-        """Evict least-recently-used shards until total_bytes + incoming_bytes <= max_bytes."""
+        """Evict least-recently-used shards until total_bytes + incoming_bytes <= max_bytes.
+
+        Raises OSError if incoming_bytes still do not fit, so that disk_gb is a hard limit for the cache.
+        """
         protected = protected or set()
-        files = [p for p in self.root.rglob("*.safetensors") if p.is_file()]
-        total = sum(p.stat().st_size for p in files)
+        files = [p for p in self.root.rglob("*") if p.is_file() and p.suffix in (".safetensors", ".gguf", ".part")]
+        total = self.total_bytes()
         if total + incoming_bytes <= self.max_bytes:
             return
         files.sort(key=lambda p: p.stat().st_atime)
@@ -132,6 +153,11 @@ class ShardCache:
                 total -= sz
             except OSError:
                 pass
+        if incoming_bytes and total + incoming_bytes > self.max_bytes:
+            raise OSError(
+                f"disk limit: this task needs {(total + incoming_bytes) / 1024**3:.2f} GB in the shard cache, "
+                f"but disk_gb allows {self.max_bytes / 1024**3:.2f} GB"
+            )
 
     def _candidate_urls(self, study: OblitStudy, shard: ShardSpec) -> list[str]:
         urls: list[str] = []
@@ -166,7 +192,9 @@ class ShardCache:
                 return target
             target.unlink(missing_ok=True)
 
-        self.enforce_budget(shard.size_bytes, protected=protected)
+        part = target.with_suffix(target.suffix + ".part")
+        partial_bytes = part.stat().st_size if part.is_file() else 0
+        self.enforce_budget(max(0, shard.size_bytes - partial_bytes), protected={*(protected or ()), part})
 
         # Optional local mirror directory shortcut (offline tests or pre-seeded cache).
         if local_source_dir is not None:
@@ -175,7 +203,6 @@ class ShardCache:
                 shutil.copyfile(src, target)
                 return target
 
-        part = target.with_suffix(target.suffix + ".part")
         last_err: Exception | None = None
         for url in self._candidate_urls(study, shard):
             try:
@@ -234,13 +261,14 @@ def _download_with_resume(
         req_headers["Range"] = f"bytes={existing}-"
         mode = "ab"
 
-    with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=True, verify=ca_cert) as client:
+    with _download_client(url, ca_cert, httpx.Timeout(30.0, read=120.0)) as client:
         with client.stream("GET", url, headers=req_headers) as resp:
             if resp.status_code == 200 and existing > 0:
                 mode = "wb"
                 existing = 0
             elif resp.status_code not in (200, 206):
                 resp.raise_for_status()
+                raise ValueError(f"unexpected HTTP {resp.status_code} from {url}")
             written = existing
             with dest.open(mode) as f:
                 for chunk in resp.iter_bytes(chunk_size=1 << 20):

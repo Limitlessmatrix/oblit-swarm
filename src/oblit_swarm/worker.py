@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import json
-import platform
-import socket
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from oblit_swarm.crypto import KeyPair, sha256_bytes
+from oblit_swarm.dag import _eval_prompts_list, build_task_dag
 from oblit_swarm.resources import ComputePacer, ResourceLimits, apply_runtime_limits, detect_host_capabilities
 from oblit_swarm.science import (
     run_ablation_partition,
@@ -28,10 +28,38 @@ from oblit_swarm.science import (
     run_reload_verify,
     run_tournament_select,
 )
-from oblit_swarm.shard_cache import ShardCache
+from oblit_swarm.shard_cache import ShardCache, tls_context
 from oblit_swarm.spec import OblitStudy, load_oblit, require_path_component
 from oblit_swarm.stage import load_local_tokenizer
 from oblit_swarm.store import RECEIPT_SIG_DOMAIN, WORKER_REQUEST_SIG_DOMAIN
+
+
+def load_host_id(path: Path) -> str:
+    """Return this machine's random host id. It is public, so it must not reveal the host name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="utf-8") as f:
+            f.write(uuid.uuid4().hex)
+    except FileExistsError:
+        pass
+    return path.read_text(encoding="utf-8").strip() or uuid.uuid4().hex
+
+
+class _CappedStream(httpx.SyncByteStream):
+    def __init__(self, stream: httpx.SyncByteStream, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+
+    def __iter__(self) -> Iterator[bytes]:
+        total = 0
+        for chunk in self._stream:
+            total += len(chunk)
+            if total > self._max_bytes:
+                raise ValueError(f"coordinator reply is larger than the ram_gb limit ({self._max_bytes} bytes)")
+            yield chunk
+
+    def close(self) -> None:
+        self._stream.close()
 
 
 class SwarmWorker:
@@ -52,14 +80,15 @@ class SwarmWorker:
         ca_cert: str | bool = True,
         heartbeat_interval_s: float = 15.0,
         poll_interval_s: float = 2.0,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.study = study
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.keypair = KeyPair.load_or_create(self.state_dir / "device.key")
         self.worker_id = self.keypair.public_hex[:16]
-        self.host_id = host_id or f"{socket.gethostname()}-{platform.system().lower()}"
-        self.display_name = display_name or socket.gethostname()
+        self.host_id = host_id or load_host_id(self.state_dir.parent / "host-id")
+        self.display_name = display_name or f"worker-{self.worker_id[:8]}"
         self.limits = limits or ResourceLimits()
         self.local_source_dir = Path(local_source_dir) if local_source_dir else None
         self.export_root = Path(export_root) if export_root else (self.state_dir / "exports")
@@ -68,6 +97,8 @@ class SwarmWorker:
         self.ca_cert = ca_cert
         self.heartbeat_interval_s = heartbeat_interval_s
         self.poll_interval_s = poll_interval_s
+        self.on_status = on_status
+        self._static_tasks: dict[str, dict[str, Any]] | None = None
 
         self.cache = ShardCache(self.state_dir / "shards", max_bytes=int(self.limits.disk_gb * (1024**3)))
         self.capabilities = detect_host_capabilities(self.state_dir)
@@ -116,6 +147,9 @@ class SwarmWorker:
         with self._status_lock:
             self._status.update(kwargs)
             self._save_state()
+            snapshot = dict(self._status)
+        if self.on_status is not None:
+            self.on_status(snapshot)
 
     def get_status(self) -> dict[str, Any]:
         with self._status_lock:
@@ -173,6 +207,9 @@ class SwarmWorker:
                 ca_cert=self.ca_cert,
             )
             self._tokenizer = load_local_tokenizer(self._tokenizer_dir)
+            # Without a tokenizer, prompts become word hashes. That only makes sense for local test models.
+            if self._tokenizer is None and self.study.spec.model.revision != "local":
+                raise RuntimeError(f"no tokenizer files found for {self.study.spec.model.repo}; results would be meaningless")
             self._tokenizer_loaded = True
         return self._tokenizer_dir, self._tokenizer
 
@@ -193,7 +230,7 @@ class SwarmWorker:
         return self.export_root / f"{self.study.study_id[7:19]}-{require_path_component(winner, 'winner method')}"
 
     def register(self, client: httpx.Client) -> None:
-        self._update_status(state="joining", last_error=None)
+        self._update_status(state="joining")
         tracker = self._select_tracker(client)
         resp = client.post(
             f"{tracker}/v1/workers/register",
@@ -234,13 +271,19 @@ class SwarmWorker:
         lease_id = assignment["lease_id"]
         task_id = assignment["task_id"]
         stage = assignment["stage"]
-        self._update_status(state="computing", current_task=task_id, current_stage=stage, progress_pct=1.0, stage_note="starting", last_error=None)
+        self._update_status(state="computing", current_task=task_id, current_stage=stage, progress_pct=1.0, stage_note="starting")
+
+        try:
+            self._check_assignment(assignment)
+        except ValueError as exc:
+            client.post(f"{self._tracker_url()}/v1/leases/{lease_id}/release", json={"reason": str(exc)[:200]})
+            raise
 
         hb_stop = threading.Event()
         hb_progress = {"pct": 1.0, "note": "starting"}
 
         def _hb_loop() -> None:
-            with httpx.Client(timeout=15.0, verify=self.ca_cert) as hb_client:
+            with self._coordinator_client(httpx.Timeout(15.0)) as hb_client:
                 while not hb_stop.wait(self.heartbeat_interval_s):
                     try:
                         hb_client.post(
@@ -293,6 +336,7 @@ class SwarmWorker:
                 self._status["state"] = "idle"
                 self._status["current_task"] = None
                 self._status["progress_pct"] = 100.0
+                self._status["last_error"] = None
                 self._status["stage_note"] = f"completed {task_id}"
                 self._save_state()
             return receipt
@@ -309,6 +353,68 @@ class SwarmWorker:
         finally:
             hb_stop.set()
             hb_thread.join(timeout=2.0)
+
+    def _coordinator_client(self, timeout: httpx.Timeout) -> httpx.Client:
+        """HTTP client whose replies cannot exceed the participant's memory limit."""
+
+        def cap_reply(response: httpx.Response) -> None:
+            if response.headers.get("content-encoding", "identity") != "identity":
+                raise ValueError("coordinator sent a compressed reply, which could expand past the memory limit")
+            response.stream = _CappedStream(response.stream, int(self.limits.ram_gb * 1024**3))
+
+        return httpx.Client(
+            timeout=timeout,
+            verify=tls_context(self.ca_cert),
+            headers={"Accept-Encoding": "identity"},
+            event_hooks={"response": [cap_reply]},
+        )
+
+    def _check_assignment(self, assignment: dict[str, Any]) -> None:
+        """Refuse work that does not follow from the signed study; the coordinator may not be the signer."""
+        spec = self.study.spec
+        if self._static_tasks is None:
+            self._static_tasks = {
+                t.task_id: json.loads(
+                    json.dumps(
+                        {
+                            "stage": t.stage,
+                            "method": t.method,
+                            "batch_index": t.batch_index,
+                            "partition_index": t.partition_index,
+                            "shards": t.shards,
+                            "payload": t.payload,
+                        }
+                    )
+                )
+                for t in build_task_dag(self.study)
+            }
+        task_id = assignment["task_id"]
+        expected = self._static_tasks.get(task_id)
+        bayesian = spec.workflow.kind == "bayesian"
+        if expected is not None:
+            fields = set(expected)
+            if bayesian and expected["stage"] in ("bayesian_select", "export", "reload_verify"):
+                fields.discard("payload")  # grows with every wave; these stages take no prompts except below
+                known = {p["text"] for p in _eval_prompts_list(self.study)}
+                if any(p["text"] not in known for p in assignment["payload"].get("prompts", [])):
+                    raise ValueError(f"assignment {task_id} has prompts that are not in the signed study")
+            for key in sorted(fields):
+                if assignment.get(key) != expected[key]:
+                    raise ValueError(f"assignment {task_id} does not match the signed study: {key}")
+            return
+        # Later Bayesian waves are created while the study runs, so only their shape can be checked.
+        payload = assignment["payload"]
+        part = next((p for p in spec.model.partitions if p.index == assignment.get("partition_index")), None)
+        known = {p["text"] for p in _eval_prompts_list(self.study)}
+        if (
+            not bayesian
+            or part is None
+            or assignment["stage"] not in ("edit", "evaluate")
+            or list(assignment["shards"]) != list(part.shards)
+            or (payload.get("first_layer"), payload.get("end_layer")) != (part.first_layer, part.end_layer)
+            or any(p["text"] not in known for p in payload.get("prompts", []))
+        ):
+            raise ValueError(f"assignment {task_id} is not part of the signed study")
 
     def _download_blob(self, client: httpx.Client, digest: str) -> bytes:
         resp = client.get(f"{self._tracker_url()}/v1/blobs/{digest}")
@@ -506,7 +612,8 @@ class SwarmWorker:
     def run_until_complete(self, *, max_idle_polls: int | None = None) -> dict[str, Any]:
         """Run continuously until study completes, stop() is called, or max_idle_polls reached."""
         idle_polls = 0
-        with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), verify=self.ca_cert) as client:
+        with self._coordinator_client(httpx.Timeout(30.0, read=120.0)) as client:
+            failures = 0
             self.register(client)
             while not self._stop_event.is_set():
                 if self._pause_event.is_set():
@@ -515,18 +622,22 @@ class SwarmWorker:
                 try:
                     res = self.run_once(client)
                     if res is not None:
+                        failures = 0
                         idle_polls = 0
                         continue
                     status_resp = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/status")
                     status_resp.raise_for_status()
                     st = status_resp.json()
-                except Exception:
+                    failures = 0
+                except Exception as exc:
+                    failures += 1
+                    self._update_status(state="error", last_error=str(exc))
                     self._active_tracker = None
                     try:
                         self.register(client)
                     except Exception:
                         pass
-                    time.sleep(self.poll_interval_s)
+                    self._stop_event.wait(min(60.0, self.poll_interval_s * 2 ** min(failures - 1, 5)))
                     continue
                 if st.get("status") == "completed":
                     self._update_status(state="idle", stage_note="study completed")

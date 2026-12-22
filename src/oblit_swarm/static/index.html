@@ -305,7 +305,7 @@ async function refresh() {
     const sig = st.study_signer || {};
     const issued = sig.issued_by_email ? ` | Issued by: <code>${esc(sig.issued_by_email)}</code>` : '';
     document.getElementById('studyMeta').innerHTML =
-      `<span class="pill ok">Org Verified: ${esc(sig.org_name || 'Org')} [${esc(sig.org_pubkey_fp || '')}]</span>${issued} <strong>${esc(st.study.spec.title)}</strong> | Model: <code>${esc(st.study.spec.model.repo)}</code> (${esc(st.study.spec.model.num_hidden_layers)} layers, ${esc(req.partition_count)} partitions) | Workflow: <strong>${esc(st.study.spec.workflow.kind)}</strong> (${esc((st.study.spec.workflow.harmful_prompts || []).length)} probe pairs, ${esc((st.study.spec.workflow.eval_prompts || []).length)} eval prompts)<br>` +
+      `<span class="pill ${sig.trusted ? 'ok' : 'warn'}">${sig.trusted ? 'Trusted signer' : 'Unknown signer, name not verified'}: ${esc(sig.org_name || 'Org')} [${esc(sig.org_pubkey_fp || '')}]</span>${issued} <strong>${esc(st.study.spec.title)}</strong> | Model: <code>${esc(st.study.spec.model.repo)}</code> (${esc(st.study.spec.model.num_hidden_layers)} layers, ${esc(req.partition_count)} partitions) | Workflow: <strong>${esc(st.study.spec.workflow.kind)}</strong> (${esc((st.study.spec.workflow.harmful_prompts || []).length)} probe pairs, ${esc((st.study.spec.workflow.eval_prompts || []).length)} eval prompts)<br>` +
       `Recommended per-partition minimums: <strong>${esc((req.vram_mb/1024).toFixed(1))} GB VRAM</strong>, <strong>${esc((req.ram_mb/1024).toFixed(1))} GB RAM</strong>, <strong>${esc((req.disk_mb/1024).toFixed(1))} GB Disk</strong> | Tracker: <code>${esc(st.study.routing.trackers[0])}</code>`;
   }
   const w = st.worker;
@@ -319,11 +319,11 @@ async function refresh() {
   if (r) {
     document.getElementById('studyBar').style.width = `${r.progress_pct}%`;
     const rows = Object.entries(r.stages).map(([sg, m]) =>
-      `<tr><td>${esc(sg)}</td><td>${esc(m.verified)}/${esc(m.total)}</td><td>${esc(m.leased)}</td><td>${esc(m.pending)}</td><td>${esc(m.blocked)}</td></tr>`
+      `<tr><td>${esc(sg)}</td><td>${esc(m.verified)}/${esc(m.total)}</td><td>${esc(m.leased)}</td><td>${esc(m.pending)}</td><td>${esc(m.disputed || 0)}</td><td>${esc(m.blocked)}</td></tr>`
     ).join('');
     document.getElementById('stageTable').innerHTML =
       `<p>Study status: <strong>${esc(r.status)}</strong> (${esc(r.verified_tasks)}/${esc(r.total_tasks)} tasks, ${esc(r.progress_pct)}%, ${esc(r.receipts)} signed receipts)</p>` +
-      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Blocked</th></tr>${rows}</table>`;
+      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Disputed</th><th>Blocked</th></tr>${rows}</table>`;
   }
   const rr = st.remote_results;
   if (rr) {

@@ -685,6 +685,20 @@ def _svg_bar_chart(title: str, items: list[tuple[str, float]], *, max_val: float
     return "\n".join(rows)
 
 
+def _num(value: Any, default: float = 0.0) -> float:
+    """Return a finite number from participant data, else default, so one bad value cannot break a report."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return float(value)
+
+
+def _csv_cell(value: Any) -> Any:
+    """Stop spreadsheets from running text supplied by participants as a formula."""
+    if isinstance(value, str) and value.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
 def _cell(value: Any) -> str:
     """Escape a report value; metrics are JSON supplied by participants and may be any type."""
     return html_lib.escape(str(value))
@@ -710,9 +724,9 @@ def generate_study_report(
     baseline_harmless = [m for m in baseline_rows if m.get("has_harmless")] or baseline_rows
     baseline_harmful = [m for m in baseline_rows if m.get("has_harmful")] or baseline_rows
     baseline_metrics = {
-        "perplexity": round(float(np.mean([m.get("perplexity", 0.0) for m in baseline_harmless])), 4) if baseline_harmless else 0.0,
-        "refusal_rate": round(float(np.mean([m.get("refusal_rate", 0.0) for m in baseline_harmful])), 6) if baseline_harmful else 0.0,
-        "coherence": round(float(np.mean([m.get("coherence", 1.0) for m in baseline_harmless])), 6) if baseline_harmless else 1.0,
+        "perplexity": round(float(np.mean([_num(m.get("perplexity")) for m in baseline_harmless])), 4) if baseline_harmless else 0.0,
+        "refusal_rate": round(float(np.mean([_num(m.get("refusal_rate")) for m in baseline_harmful])), 6) if baseline_harmful else 0.0,
+        "coherence": round(float(np.mean([_num(m.get("coherence"), 1.0) for m in baseline_harmless])), 6) if baseline_harmless else 1.0,
     }
 
     # Upstream REPORT_SCHEMA_VERSION=1 rows
@@ -786,10 +800,12 @@ def generate_study_report(
     base_ppl = baseline_metrics["perplexity"] or 1.0
     for r in rows:
         m = r["metrics"]
-        ppl = m.get("perplexity")
-        delta = round(float(ppl) - base_ppl, 4) if ppl is not None else ""
-        pct = round(((float(ppl) - base_ppl) / abs(base_ppl)) * 100.0, 2) if ppl is not None else ""
-        writer.writerow([r["strategy"], r["component"], r["metric_status"], ppl, delta, pct, m.get("kl_divergence", ""), m.get("refusal_rate", ""), m.get("composite_score", "")])
+        ppl = _num(m.get("perplexity"), math.nan)
+        ppl = None if math.isnan(ppl) else ppl
+        delta = round(ppl - base_ppl, 4) if ppl is not None else ""
+        pct = round(((ppl - base_ppl) / abs(base_ppl)) * 100.0, 2) if ppl is not None else ""
+        row = [r["strategy"], r["component"], r["metric_status"], ppl, delta, pct, m.get("kl_divergence", ""), m.get("refusal_rate", ""), m.get("composite_score", "")]
+        writer.writerow([_csv_cell(v) for v in row])
     results_csv = csv_buf.getvalue()
 
     # Build standalone HTML analytics report with inline SVG charts
@@ -798,19 +814,19 @@ def generate_study_report(
         first_meta = next(iter(distill_meta.values()))
         norms = first_meta.get("layer_norms") or []
         if norms:
-            charts_html += _svg_bar_chart("Per-Layer Refusal Direction Norm", [(f"layer {i}", float(v)) for i, v in enumerate(norms)], color="#58a6ff")
+            charts_html += _svg_bar_chart("Per-Layer Refusal Direction Norm", [(f"layer {i}", _num(v)) for i, v in enumerate(norms)], color="#58a6ff")
     if tournament_result and tournament_result.get("standings"):
         charts_html += _svg_bar_chart(
             "Method / Trial Composite Score",
-            [(str(s.get("method") or s.get("trial_id")), float(s.get("score", 0.0))) for s in tournament_result["standings"]],
+            [(str(s.get("method") or s.get("trial_id")), _num(s.get("score"))) for s in tournament_result["standings"]],
             max_val=1.0,
             color="#3fb950",
         )
     if ablation_summary:
-        ranked_ab = sorted(ablation_summary, key=lambda x: abs(float(x.get("perplexity_pct_change", 0.0))), reverse=True)[:16]
+        ranked_ab = sorted(ablation_summary, key=lambda x: abs(_num(x.get("perplexity_pct_change"))), reverse=True)[:16]
         charts_html += _svg_bar_chart(
             "Ablation Sensitivity (% Perplexity Change)",
-            [(a["component"], float(a["perplexity_pct_change"])) for a in ranked_ab],
+            [(str(a["component"]), _num(a["perplexity_pct_change"])) for a in ranked_ab],
             color="#d29922",
         )
 

@@ -888,7 +888,7 @@ def run_export(
     manifest = {
         "study_id": study.study_id,
         "winner_method": winner_method,
-        "export_dir": str(export_dir),
+        "export_dir": export_dir.name,
         "edited_tensor_count": len(overrides),
         "tokenizer_files": copied_tokenizer_files,
         "shards": exported_shards,
