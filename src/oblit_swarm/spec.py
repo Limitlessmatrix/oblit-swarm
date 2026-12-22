@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,20 @@ from oblit_swarm.workflows import WORKFLOW_DEFINITIONS
 SPEC_SIG_DOMAIN = "oblit.study.v1.spec"
 ROUTING_SIG_DOMAIN = "oblit.study.v1.routing"
 
+# Manifests are untrusted input: anyone can sign one. These values become path components on
+# participant machines, so they must never contain separators, drive letters, or "..".
+_SHARD_FILENAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,200}\.(?:safetensors|gguf)")
+_REPO_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?")
+_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def require_path_component(value: str, label: str) -> str:
+    """Return value if it is safe to use as a single path component, else raise ValueError."""
+    if not _PATH_COMPONENT_RE.fullmatch(value):
+        raise ValueError(f"unsafe {label}: {value!r}")
+    return value
+
 
 class ShardSpec(BaseModel):
     """One immutable Hugging Face safetensors shard pinned by SHA-256."""
@@ -24,6 +39,20 @@ class ShardSpec(BaseModel):
     size_bytes: int = Field(gt=0)
     sha256: str = Field(min_length=64, max_length=64)
     url: str | None = None
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, v: str) -> str:
+        if not _SHARD_FILENAME_RE.fullmatch(v):
+            raise ValueError(f"shard filename must be a plain .safetensors or .gguf name: {v!r}")
+        return v
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha256(cls, v: str) -> str:
+        if not _SHA256_HEX_RE.fullmatch(v):
+            raise ValueError("shard sha256 must be 64 hex characters")
+        return v
 
 
 class PartitionSpec(BaseModel):
@@ -55,6 +84,18 @@ class ModelSpec(BaseModel):
     config_json: dict[str, Any] = Field(default_factory=dict)
     shards: list[ShardSpec] = Field(min_length=1)
     partitions: list[PartitionSpec] = Field(min_length=1)
+
+    @field_validator("repo")
+    @classmethod
+    def _validate_repo(cls, v: str) -> str:
+        if not _REPO_RE.fullmatch(v):
+            raise ValueError(f"model repo must look like 'org/model': {v!r}")
+        return v
+
+    @field_validator("revision")
+    @classmethod
+    def _validate_revision(cls, v: str) -> str:
+        return require_path_component(v, "model revision")
 
 
 class VerificationPolicy(BaseModel):
@@ -100,6 +141,11 @@ class WorkflowSpec(BaseModel):
         if v not in WORKFLOW_DEFINITIONS:
             raise ValueError(f"unsupported workflow kind: {v}")
         return v
+
+    @field_validator("methods")
+    @classmethod
+    def _validate_methods(cls, v: list[str]) -> list[str]:
+        return [require_path_component(m, "method name") for m in v]
 
 
 class StudySpec(BaseModel):

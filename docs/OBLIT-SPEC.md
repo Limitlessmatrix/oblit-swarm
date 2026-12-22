@@ -96,7 +96,9 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
 
 - **Study registration:** `POST /v1/studies` requires valid Ed25519 `spec_sig` and `routing_sig` signatures (`400` on invalid/tampered manifests). Coordinators accept any validly signed study by default; pass `--trusted-org-pubkey` (or `OBLIT_TRUSTED_ORG_PUBKEYS`) to restrict registration to pinned signer keys (`403` otherwise), or `--local-studies-only` to disable remote registration.
 - **Researcher participation:** Workers auto-generate a local Ed25519 `device.key`, verify `.oblit` signatures locally (with optional `--trusted-org-pubkey` pinning), and sign every task receipt (`oblit.receipt.v1`).
-- **Desktop UI:** Exposes both Researcher and Organizer Studio tabs directly with no account login required.
+- **Manifests are untrusted:** a valid signature only identifies the signer. `shards[].filename` must be a plain `.safetensors` or `.gguf` name, `revision` and `methods[]` single path components, and `repo` `org/model`; anything else fails to load. The participant's Hugging Face token is sent only to `https://huggingface.co`, never to `mirrors` or `shards[].url`.
+- **Witnesses:** each worker (and each host, with `require_distinct_host`) contributes at most one receipt per task. `host_id` is self-reported and keys are free to create, so a quorum does not stop one party that runs many identities; use trusted participants when results matter.
+- **Desktop UI:** Exposes both Researcher and Organizer Studio tabs directly with no account login required. It accepts requests only for a loopback host (or the `--host` it is bound to) and only from its own origin. With `--host 0.0.0.0` anyone who can reach the port controls it.
 
 ## 4. Workflows and Task DAGs
 
@@ -121,7 +123,7 @@ States: `blocked`, `pending`, `leased`, `verified`, `disputed`.
 - `leased -> leased`: 15s progress heartbeats refresh `last_heartbeat_at`.
 - `leased -> pending`: heartbeat older than `stale_lease_seconds` (default 180s) or explicit release.
 - `leased -> verified`: `witness_count` agreeing receipts exist (tensor-by-tensor `safetensors.safe_open` float64 cosine/L2 check, structural check for `*_json` metadata tensors). Triggers Bayesian wave spawning (if applicable) and dependent promotion.
-- `leased -> disputed`: witness outputs disagree outside tolerance; opens tie-breaker witness slot.
+- `leased -> disputed`: witness outputs disagree outside tolerance; opens one tie-breaker witness slot at a time until `witness_count` receipts agree.
 
 ### 5.2 Cross-Architecture Precision
 

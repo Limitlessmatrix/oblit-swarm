@@ -924,7 +924,7 @@ def run_reload_verify(
     if all(p.is_file() for p in local_exported):
         expected_hashes = {s["filename"]: s["sha256"] for s in export_manifest.get("shards", [])}
         for fn, p in zip(part.shards, local_exported):
-            if fn in expected_hashes and sha256_file(p).removeprefix("sha256:") != expected_hashes[fn]:
+            if sha256_file(p).removeprefix("sha256:") != expected_hashes.get(fn):
                 raise ValueError(f"exported shard checksum mismatch: {fn}")
         shard_paths = local_exported
         reloaded_from = "exported_dir"

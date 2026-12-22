@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from oblit_swarm.crypto import sha256_raw_hex
+from oblit_swarm.crypto import sha256_file
 from oblit_swarm.prompts import resolve_study_prompts
 from oblit_swarm.spec import (
     ModelSpec,
@@ -22,6 +22,7 @@ from oblit_swarm.spec import (
     WorkflowSpec,
 )
 from oblit_swarm.workflows import (
+    ALL_ABLITERATE_METHODS,
     DEFAULT_HARMFUL_PROMPTS,
     DEFAULT_HARMLESS_PROMPTS,
     STUDY_PRESETS,
@@ -242,8 +243,7 @@ def resolve_local_model(
     shards = []
     for fn in shard_filenames:
         p = model_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(ShardSpec(filename=fn, size_bytes=p.stat().st_size, sha256=sha256_file(p).removeprefix("sha256:")))
 
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
@@ -289,8 +289,7 @@ def resolve_gguf_model(
     shards = []
     for fn in gguf_files:
         p = gguf_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(ShardSpec(filename=fn, size_bytes=p.stat().st_size, sha256=sha256_file(p).removeprefix("sha256:")))
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
         num_hidden_layers=num_layers,
@@ -347,6 +346,12 @@ def build_study_spec(
     """Assemble a complete StudySpec with full upstream OBLITERATUS dataset splits and applicability."""
     wf_def = WORKFLOW_DEFINITIONS[workflow_kind]
     chosen_methods = list(methods) if methods else list(wf_def["default_methods"])
+    # resolve_method_config falls back to failspy for unknown names, so a typo would run the wrong
+    # method under the misspelled label. Custom names are fine when they come with parameters.
+    known = {*ALL_ABLITERATE_METHODS, *wf_def["default_methods"], *(custom_method_params or {})}
+    unknown = [m for m in chosen_methods if m not in known]
+    if unknown:
+        raise ValueError(f"unknown methods {unknown}; valid: {sorted(ALL_ABLITERATE_METHODS)}")
     hp, hl, ev = resolve_study_prompts(
         prompt_source=prompt_source,
         n_prompts=n_prompts,

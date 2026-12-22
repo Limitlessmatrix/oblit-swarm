@@ -48,7 +48,7 @@ def load_local_tokenizer(tokenizer_dir: Path | None) -> Any | None:
     td = Path(tokenizer_dir)
     if not any((td / fn).is_file() for fn in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")):
         return None
-    return AutoTokenizer.from_pretrained(str(td), local_files_only=True)
+    return AutoTokenizer.from_pretrained(str(td), local_files_only=True, trust_remote_code=False)
 
 
 def encode_prompt(text: str, vocab_size: int, *, tokenizer: Any | None = None, max_len: int = 128) -> torch.Tensor:

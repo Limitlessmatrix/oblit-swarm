@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +12,11 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from oblit_swarm import __version__
+from oblit_swarm.research_flows import REPORT_HEADERS
 from oblit_swarm.spec import OblitStudy
 from oblit_swarm.store import CoordinatorStore
+
+DEFAULT_MAX_BLOB_BYTES = 32 * 1024**3
 
 
 class WorkerRegisterRequest(BaseModel):
@@ -52,6 +57,7 @@ def create_coordinator_app(
     stale_lease_seconds: float = 180.0,
     trusted_org_pubkeys: set[str] | None = None,
     local_studies_only: bool = False,
+    max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES,
 ) -> FastAPI:
     """Create the FastAPI coordinator application backed by SQLite WAL."""
     store = CoordinatorStore(data_dir, stale_lease_seconds=stale_lease_seconds)
@@ -128,7 +134,7 @@ def create_coordinator_app(
     def study_report_html(study_id: str) -> HTMLResponse:
         try:
             rep = store.build_study_report(study_id)
-            return HTMLResponse(content=rep["report_html"])
+            return HTMLResponse(content=rep["report_html"], headers=REPORT_HEADERS)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -142,13 +148,16 @@ def create_coordinator_app(
 
     @app.post("/v1/workers/register")
     def register_worker(req: WorkerRegisterRequest) -> dict[str, Any]:
-        return store.register_worker(
-            pubkey=req.pubkey,
-            host_id=req.host_id,
-            display_name=req.display_name,
-            capabilities=req.capabilities,
-            limits=req.limits,
-        )
+        try:
+            return store.register_worker(
+                pubkey=req.pubkey,
+                host_id=req.host_id,
+                display_name=req.display_name,
+                capabilities=req.capabilities,
+                limits=req.limits,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/v1/workers/poll")
     def poll_work(req: WorkerPollRequest) -> dict[str, Any]:
@@ -192,23 +201,21 @@ def create_coordinator_app(
 
     @app.put("/v1/blobs")
     async def upload_blob(request: Request) -> dict[str, Any]:
-        import hashlib
-        import uuid
-
         tmp = store.blobs.root / f".upload-{uuid.uuid4().hex}.tmp"
         h = hashlib.sha256()
         total = 0
         try:
             with tmp.open("wb") as f:
                 async for chunk in request.stream():
-                    if chunk:
-                        f.write(chunk)
-                        h.update(chunk)
-                        total += len(chunk)
+                    total += len(chunk)
+                    if total > max_blob_bytes:
+                        raise HTTPException(status_code=413, detail=f"blob exceeds {max_blob_bytes} bytes")
+                    f.write(chunk)
+                    h.update(chunk)
             digest = "sha256:" + h.hexdigest()
             store.blobs.put_file(tmp, digest)
             return {"digest": digest, "bytes": total}
-        except Exception:
+        except BaseException:  # includes cancellation when the client disconnects mid-upload
             tmp.unlink(missing_ok=True)
             raise
 
@@ -224,7 +231,7 @@ def create_coordinator_app(
     def mirror_file(filename: str) -> FileResponse:
         if app.state.mirror_dir is None:
             raise HTTPException(status_code=404, detail="mirror disabled")
-        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        if not filename or any(c in filename for c in "/\\:") or filename in (".", ".."):
             raise HTTPException(status_code=400, detail="invalid mirror filename")
         candidate = app.state.mirror_dir / filename
         if not candidate.is_file():

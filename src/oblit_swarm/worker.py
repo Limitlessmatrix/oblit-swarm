@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from oblit_swarm.crypto import KeyPair
+from oblit_swarm.crypto import KeyPair, sha256_bytes
 from oblit_swarm.resources import ComputePacer, ResourceLimits, apply_runtime_limits, detect_host_capabilities
 from oblit_swarm.science import (
     run_ablation_partition,
@@ -28,7 +28,7 @@ from oblit_swarm.science import (
     run_tournament_select,
 )
 from oblit_swarm.shard_cache import ShardCache
-from oblit_swarm.spec import OblitStudy, load_oblit
+from oblit_swarm.spec import OblitStudy, load_oblit, require_path_component
 from oblit_swarm.stage import load_local_tokenizer
 from oblit_swarm.store import RECEIPT_SIG_DOMAIN
 
@@ -99,7 +99,8 @@ class SwarmWorker:
         if self.state_file.exists():
             try:
                 saved = json.loads(self.state_file.read_text(encoding="utf-8"))
-                base.update(saved)
+                if saved.get("study_id") == self.study.study_id:
+                    base.update(saved)
                 base["limits"] = self.limits.to_dict()
             except Exception:
                 pass
@@ -181,6 +182,9 @@ class SwarmWorker:
             return "cuda:0"
         return "cpu"
 
+    def _export_dir(self, winner: str) -> Path:
+        return self.export_root / f"{self.study.study_id[7:19]}-{require_path_component(winner, 'winner method')}"
+
     def register(self, client: httpx.Client) -> None:
         self._update_status(state="joining", last_error=None)
         tracker = self._select_tracker(client)
@@ -246,7 +250,9 @@ class SwarmWorker:
             self._update_status(state="uploading")
             up = client.put(f"{self._tracker_url()}/v1/blobs", content=output_bytes)
             up.raise_for_status()
-            output_digest = up.json()["digest"]
+            output_digest = sha256_bytes(output_bytes)
+            if up.json()["digest"] != output_digest:
+                raise ValueError("coordinator returned a different digest for the uploaded output")
 
             signed_payload = {
                 "study_id": self.study.study_id,
@@ -294,6 +300,8 @@ class SwarmWorker:
     def _download_blob(self, client: httpx.Client, digest: str) -> bytes:
         resp = client.get(f"{self._tracker_url()}/v1/blobs/{digest}")
         resp.raise_for_status()
+        if sha256_bytes(resp.content) != digest:
+            raise ValueError(f"downloaded blob does not match its digest: {digest}")
         return resp.content
 
     def _fetch_shards(self, filenames: list[str], progress_cb) -> list[Path]:
@@ -425,7 +433,7 @@ class SwarmWorker:
             shard_list = self._fetch_shards(assignment["shards"], progress_cb)
             shard_map = {fn: p for fn, p in zip(assignment["shards"], shard_list)}
             tok_dir, _ = self._ensure_tokenizer()
-            export_dir = self.export_root / f"{self.study.study_id[7:19]}-{winner}"
+            export_dir = self._export_dir(winner)
             return run_export(self.study, shard_map, edit_blobs, export_dir, winner, tokenizer_dir=tok_dir)
 
         if stage == "reload_verify":
@@ -436,6 +444,9 @@ class SwarmWorker:
             pred_blob = self._download_blob(client, deps[pred_id]["blob_digest"]) if pred_id else None
             ref_blob = None
             winner = exp_manifest["winner_method"]
+            # The manifest comes from whichever worker exported. Never open the path it names: use our own
+            # export directory, or the verified reconstruction fallback when the export is not on this host.
+            exp_manifest["export_dir"] = str(self._export_dir(winner))
             eval_list = payload.get("eval_tasks", {}).get(winner, [])
             if eval_list:
                 t_resp = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/tasks/{eval_list[0]}")
@@ -490,6 +501,12 @@ class SwarmWorker:
                     continue
                 try:
                     res = self.run_once(client)
+                    if res is not None:
+                        idle_polls = 0
+                        continue
+                    status_resp = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/status")
+                    status_resp.raise_for_status()
+                    st = status_resp.json()
                 except Exception:
                     self._active_tracker = None
                     try:
@@ -498,10 +515,6 @@ class SwarmWorker:
                         pass
                     time.sleep(self.poll_interval_s)
                     continue
-                if res is not None:
-                    idle_polls = 0
-                    continue
-                st = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/status").json()
                 if st.get("status") == "completed":
                     self._update_status(state="idle", stage_note="study completed")
                     return st

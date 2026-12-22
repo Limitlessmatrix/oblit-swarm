@@ -234,6 +234,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         stale_lease_seconds=args.stale_lease_seconds,
         trusted_org_pubkeys=trusted or None,
         local_studies_only=args.local_studies_only,
+        max_blob_bytes=int(args.max_blob_gb * 1024**3),
     )
     if args.oblit:
         for p in args.oblit:
@@ -374,6 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--stale-lease-seconds", type=float, default=180.0)
     p_srv.add_argument("--trusted-org-pubkey", action="append", default=[])
     p_srv.add_argument("--local-studies-only", action="store_true")
+    p_srv.add_argument("--max-blob-gb", type=float, default=32.0, help="Reject task output uploads larger than this")
     p_srv.set_defaults(func=_cmd_serve)
 
     p_join = sub.add_parser("join", help="Join a signed .oblit study as a worker")

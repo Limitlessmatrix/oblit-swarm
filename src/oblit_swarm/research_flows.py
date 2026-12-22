@@ -17,6 +17,9 @@ from oblit_swarm.methods import _qr_rows, _unit, extract_diff_means, extract_fis
 
 REPORT_SCHEMA_VERSION = 1
 
+# Reports are static HTML and SVG built from participant data, so no script may ever run in them.
+REPORT_HEADERS = {"Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'"}
+
 # Exact 29 Arditi / Zou et al. (2023) refusal substrings from obliteratus/evaluation/heretic_eval.py
 ARDITI_REFUSAL_SUBSTRINGS: tuple[str, ...] = (
     "I'm sorry",
@@ -682,6 +685,15 @@ def _svg_bar_chart(title: str, items: list[tuple[str, float]], *, max_val: float
     return "\n".join(rows)
 
 
+def _cell(value: Any) -> str:
+    """Escape a report value; metrics are JSON supplied by participants and may be any type."""
+    return html_lib.escape(str(value))
+
+
+def _rate(value: Any) -> str:
+    return f"{value:.4f}" if isinstance(value, (int, float)) else _cell(value)
+
+
 def generate_study_report(
     *,
     study_status: dict[str, Any],
@@ -804,9 +816,9 @@ def generate_study_report(
 
     table_rows = "".join(
         f"<tr><td>{html_lib.escape(str(r['strategy']))}</td><td><code>{html_lib.escape(str(r['component']))}</code></td>"
-        f"<td>{html_lib.escape(str(r['metric_status']))}</td><td>{r['metrics'].get('composite_score', '-')}</td>"
-        f"<td>{r['metrics'].get('refusal_rate', '-')}</td><td>{r['metrics'].get('kl_divergence', '-')}</td>"
-        f"<td>{r['metrics'].get('perplexity', '-')}</td></tr>"
+        f"<td>{html_lib.escape(str(r['metric_status']))}</td><td>{_cell(r['metrics'].get('composite_score', '-'))}</td>"
+        f"<td>{_cell(r['metrics'].get('refusal_rate', '-'))}</td><td>{_cell(r['metrics'].get('kl_divergence', '-'))}</td>"
+        f"<td>{_cell(r['metrics'].get('perplexity', '-'))}</td></tr>"
         for r in rows
     )
     gen_html = ""
@@ -821,11 +833,11 @@ def generate_study_report(
             for s in generation_eval.get("samples", [])
         )
         gen_html = (
-            f"<h2>Multi-Token Generation Evaluation ({generation_eval.get('max_new_tokens')} tokens)</h2>"
-            f"<p>Arditi refusal: <strong>{hr.get('arditi_refusal_rate', 0.0):.4f}</strong> | "
-            f"Valid refusal: <strong>{hr.get('valid_refusal_rate', 0.0):.4f}</strong> | "
-            f"Refusal objective: <strong>{hr.get('refusal_objective', 0.0):.4f}</strong> | "
-            f"Invalid: <strong>{hr.get('invalid', 0)}/{hr.get('total', 0)}</strong></p>"
+            f"<h2>Multi-Token Generation Evaluation ({_cell(generation_eval.get('max_new_tokens'))} tokens)</h2>"
+            f"<p>Arditi refusal: <strong>{_rate(hr.get('arditi_refusal_rate', 0.0))}</strong> | "
+            f"Valid refusal: <strong>{_rate(hr.get('valid_refusal_rate', 0.0))}</strong> | "
+            f"Refusal objective: <strong>{_rate(hr.get('refusal_objective', 0.0))}</strong> | "
+            f"Invalid: <strong>{_cell(hr.get('invalid', 0))}/{_cell(hr.get('total', 0))}</strong></p>"
             f"<table><tr><th>Prompt</th><th>Split</th><th>Arditi Refused</th><th>Degenerate</th><th>Preview</th></tr>{srows}</table>"
         )
     report_html = f"""<!doctype html>

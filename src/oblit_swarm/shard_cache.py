@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import os
-import time
+import shutil
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
 from oblit_swarm.spec import OblitStudy, ShardSpec
 
 HF_RESOLVE_BASE = "https://huggingface.co"
+MAX_TOKENIZER_FILE_BYTES = 256 * 1024 * 1024
 
 TOKENIZER_FILENAMES = (
     "tokenizer.json",
@@ -22,6 +24,14 @@ TOKENIZER_FILENAMES = (
     "tokenizer.model",
     "generation_config.json",
 )
+
+
+def _auth_headers(url: str, hf_token: str | None) -> dict[str, str]:
+    """Attach the participant's HF token only to huggingface.co, never to manifest-supplied hosts."""
+    parts = urlsplit(url)
+    if hf_token and parts.scheme == "https" and parts.hostname == "huggingface.co":
+        return {"Authorization": f"Bearer {hf_token}"}
+    return {}
 
 
 class ShardCache:
@@ -57,10 +67,6 @@ class ShardCache:
         if any((tok_dir / fn).is_file() for fn in ("tokenizer.json", "tokenizer.model", "vocab.json")):
             return tok_dir
 
-        headers: dict[str, str] = {}
-        if hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
-
         fetched_any = False
         for fn in TOKENIZER_FILENAMES:
             dst = tok_dir / fn
@@ -79,9 +85,9 @@ class ShardCache:
             for url in urls:
                 try:
                     with httpx.Client(timeout=httpx.Timeout(10.0, read=30.0), follow_redirects=True, verify=ca_cert) as client:
-                        resp = client.get(url, headers=headers)
-                        if resp.status_code == 200 and resp.content:
-                            dst.write_bytes(resp.content)
+                        content = _get_bounded(client, url, _auth_headers(url, hf_token), MAX_TOKENIZER_FILE_BYTES)
+                        if content:
+                            dst.write_bytes(content)
                             fetched_any = True
                             break
                 except Exception:
@@ -166,18 +172,14 @@ class ShardCache:
         if local_source_dir is not None:
             src = Path(local_source_dir) / filename
             if src.is_file() and _verify_sha256(src, shard.sha256):
-                target.write_bytes(src.read_bytes())
+                shutil.copyfile(src, target)
                 return target
 
         part = target.with_suffix(target.suffix + ".part")
-        headers: dict[str, str] = {}
-        if hf_token:
-            headers["Authorization"] = f"Bearer {hf_token}"
-
         last_err: Exception | None = None
         for url in self._candidate_urls(study, shard):
             try:
-                _download_with_resume(url, part, shard.size_bytes, headers=headers, ca_cert=ca_cert)
+                _download_with_resume(url, part, shard.size_bytes, headers=_auth_headers(url, hf_token), ca_cert=ca_cert)
                 if not _verify_sha256(part, shard.sha256):
                     part.unlink(missing_ok=True)
                     raise ValueError(f"SHA-256 mismatch for {filename} from {url}")
@@ -196,6 +198,19 @@ def _verify_sha256(path: Path, expected_hex: str) -> bool:
         while chunk := f.read(1 << 20):
             h.update(chunk)
     return h.hexdigest().lower() == expected_hex.lower()
+
+
+def _get_bounded(client: httpx.Client, url: str, headers: dict[str, str], max_bytes: int) -> bytes | None:
+    """Return the body of a 200 response, or None on another status or once it exceeds max_bytes."""
+    body = bytearray()
+    with client.stream("GET", url, headers=headers) as resp:
+        if resp.status_code != 200:
+            return None
+        for chunk in resp.iter_bytes():
+            body += chunk
+            if len(body) > max_bytes:
+                return None
+    return bytes(body)
 
 
 def _download_with_resume(
@@ -226,8 +241,13 @@ def _download_with_resume(
                 existing = 0
             elif resp.status_code not in (200, 206):
                 resp.raise_for_status()
+            written = existing
             with dest.open(mode) as f:
                 for chunk in resp.iter_bytes(chunk_size=1 << 20):
-                    f.write(chunk)
-                    if time.monotonic() < 0:
+                    written += len(chunk)
+                    if written > expected_size:
                         break
+                    f.write(chunk)
+    if written > expected_size:
+        dest.unlink(missing_ok=True)
+        raise ValueError(f"response from {url} is larger than the pinned {expected_size} bytes")
