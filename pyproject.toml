@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oblit-swarm"
+version = "0.1.0"
+description = "Distributed partitioned LLM research and OBLITERATUS swarm"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=43.0.0",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.8.0",
+    "safetensors>=0.4.5",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+compute = [
+    "accelerate>=0.34.0",
+    "numpy>=1.26.0",
+    "torch>=2.4.0",
+    "transformers>=4.46.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+oblit = "oblit_swarm.cli:main"
+oblit-coordinator = "oblit_swarm.cli:coordinator_main"
+oblit-worker = "oblit_swarm.cli:worker_main"
+oblit-gui = "oblit_swarm.cli:gui_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oblit_swarm = ["static/*", "data/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

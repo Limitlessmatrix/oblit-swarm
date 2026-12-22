@@ -1,0 +1,14 @@
+/dist/
+/build/
+/deployment/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.clixml
+*.test
+*.building
