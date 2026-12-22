@@ -289,6 +289,7 @@ def _cmd_gui(args: argparse.Namespace) -> int:
         open_browser=not args.no_browser,
         ca_cert=args.ca_cert,
         trusted_org_pubkeys=trusted,
+        allowed_hosts=args.allowed_host,
     )
     return 0
 
@@ -402,6 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--state-dir", default=str(_default_state_dir() / "desktop"))
     p_gui.add_argument("--host", default="127.0.0.1")
     p_gui.add_argument("--port", type=int, default=8765)
+    p_gui.add_argument("--allowed-host", action="append", default=[], help="Extra DNS name the UI may be opened under")
     p_gui.add_argument("--no-browser", action="store_true")
     p_gui.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_gui.add_argument("--trusted-org-pubkey", action="append", default=[])

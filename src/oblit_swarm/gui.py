@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 import threading
 import webbrowser
 from collections.abc import Awaitable, Callable, Iterable
@@ -29,7 +31,6 @@ from oblit_swarm.workflows import STUDY_PRESETS, TOURNEY_METHODS, WORKFLOW_DEFIN
 
 STATIC_DIR = Path(__file__).parent / "static"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-WILDCARD_HOSTS = frozenset({"0.0.0.0", "::"})
 
 
 def _hostname(netloc: str) -> str | None:
@@ -37,6 +38,19 @@ def _hostname(netloc: str) -> str | None:
         return urlsplit(f"//{netloc}").hostname
     except ValueError:
         return None
+
+
+def _is_trusted_host(name: str | None, allowed: set[str]) -> bool:
+    """Accept allowed names and IP addresses. DNS rebinding needs a DNS name the attacker controls."""
+    if name is None:
+        return False
+    if name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class LoadOblitRequest(BaseModel):
@@ -270,12 +284,12 @@ def create_gui_app(
     initial_oblit: Path | None = None,
     ca_cert: str | bool | None = None,
     trusted_org_pubkeys: set[str] | None = None,
-    allowed_hosts: Iterable[str] | None = LOOPBACK_HOSTS,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
 ) -> FastAPI:
     """Create the local desktop Researcher + Organizer web UI server.
 
-    The API has no login and can write files and start workers, so requests must use a Host in
-    allowed_hosts (None disables the check) and, when a browser sends an Origin, come from this UI.
+    The API has no login and can write files and start workers, so requests must use an IP
+    address or a Host in allowed_hosts and, when a browser sends an Origin, come from this UI.
     """
     ctrl = DesktopController(
         state_dir,
@@ -285,12 +299,12 @@ def create_gui_app(
     )
     app = FastAPI(title="OBLITERATUS Swarm Desktop", version=__version__)
     app.state.controller = ctrl
-    hosts = None if allowed_hosts is None else {h.lower() for h in allowed_hosts}
+    hosts = {h.lower() for h in allowed_hosts}
 
     @app.middleware("http")
     async def reject_foreign_requests(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         host = request.headers.get("host", "")
-        if hosts is not None and _hostname(host) not in hosts:
+        if not _is_trusted_host(_hostname(host), hosts):
             return JSONResponse({"detail": "unexpected Host header"}, status_code=403)
         origin = request.headers.get("origin")
         if origin is not None and origin.lower() != f"{request.url.scheme}://{host}".lower():
@@ -518,6 +532,7 @@ def launch_gui(
     open_browser: bool = True,
     ca_cert: str | bool | None = None,
     trusted_org_pubkeys: set[str] | None = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> None:
     if handoff_to_running_gui(host, port, initial_oblit=initial_oblit, open_browser=open_browser):
         return
@@ -526,8 +541,7 @@ def launch_gui(
         initial_oblit=initial_oblit,
         ca_cert=ca_cert,
         trusted_org_pubkeys=trusted_org_pubkeys,
-        # Bound to every interface, the UI may be reached by any name, so only the Origin check applies.
-        allowed_hosts=None if host in WILDCARD_HOSTS else LOOPBACK_HOSTS | {host},
+        allowed_hosts={*LOOPBACK_HOSTS, host, socket.gethostname(), *allowed_hosts},
     )
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(f"http://{host}:{port}")).start()

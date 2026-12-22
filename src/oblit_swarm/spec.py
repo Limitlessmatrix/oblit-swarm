@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from oblit_swarm import OBLIT_FORMAT, UPSTREAM_OBLITERATUS_REVISION
 from oblit_swarm.crypto import KeyPair, canonical_json, sha256_bytes, verify_object
-from oblit_swarm.workflows import WORKFLOW_DEFINITIONS
+from oblit_swarm.workflows import ALL_ABLITERATE_METHODS, WORKFLOW_DEFINITIONS
 
 SPEC_SIG_DOMAIN = "oblit.study.v1.spec"
 ROUTING_SIG_DOMAIN = "oblit.study.v1.routing"
@@ -146,6 +146,16 @@ class WorkflowSpec(BaseModel):
     @classmethod
     def _validate_methods(cls, v: list[str]) -> list[str]:
         return [require_path_component(m, "method name") for m in v]
+
+    @model_validator(mode="after")
+    def _reject_unknown_methods(self) -> WorkflowSpec:
+        # resolve_method_config falls back to failspy for unknown names, so a typo would run the wrong
+        # method under the misspelled label. Custom names are fine when they come with parameters.
+        known = {*ALL_ABLITERATE_METHODS, *WORKFLOW_DEFINITIONS[self.kind]["default_methods"], *self.custom_method_params}
+        unknown = [m for m in self.methods if m not in known]
+        if unknown:
+            raise ValueError(f"unknown methods {unknown}; valid: {sorted(ALL_ABLITERATE_METHODS)}")
+        return self
 
 
 class StudySpec(BaseModel):

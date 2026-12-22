@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -22,18 +23,44 @@ MAX_REQUEST_AGE_SECONDS = 600
 DEFAULT_MAX_BLOB_BYTES = 32 * 1024**3
 
 
+class ReplayGuard:
+    """Remembers request signatures until they expire, so a captured request works only once."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._expires: dict[str, float] = {}
+
+    def claim(self, signature: str, expires_at: float) -> bool:
+        """Record a verified signature; False if it was already used."""
+        now = time.time()
+        with self._lock:
+            # Insertion order is close to expiry order, so stale entries collect at the front.
+            while self._expires:
+                oldest = next(iter(self._expires))
+                if self._expires[oldest] >= now:
+                    break
+                del self._expires[oldest]
+            if signature in self._expires:
+                return False
+            self._expires[signature] = expires_at
+            return True
+
+
 class SignedWorkerRequest(BaseModel):
     """Request that must prove possession of the worker's Ed25519 device key."""
 
     issued_at: int
-    signature: str
+    nonce: str = Field(min_length=16, max_length=64)
+    signature: str = Field(pattern=r"^[0-9a-f]{128}$")
 
-    def verify(self, action: str, pubkey: str) -> None:
+    def verify(self, action: str, pubkey: str, replays: ReplayGuard) -> None:
         if abs(time.time() - self.issued_at) > MAX_REQUEST_AGE_SECONDS:
             raise HTTPException(status_code=401, detail="worker request expired; check the system clock")
-        payload = {"action": action, **self.model_dump(mode="json", exclude={"signature"})}
+        payload = {"action": action, **self.model_dump(mode="json", exclude={"signature"}, exclude_unset=True)}
         if not verify_object(pubkey, self.signature, WORKER_REQUEST_SIG_DOMAIN, payload):
             raise HTTPException(status_code=401, detail="invalid worker request signature")
+        if not replays.claim(self.signature, self.issued_at + MAX_REQUEST_AGE_SECONDS):
+            raise HTTPException(status_code=401, detail="worker request was already used")
 
 
 class WorkerRegisterRequest(SignedWorkerRequest):
@@ -78,6 +105,7 @@ def create_coordinator_app(
 ) -> FastAPI:
     """Create the FastAPI coordinator application backed by SQLite WAL."""
     store = CoordinatorStore(data_dir, stale_lease_seconds=stale_lease_seconds)
+    replays = ReplayGuard()
     trusted = {k.strip().lower() for k in (trusted_org_pubkeys or set()) if k.strip()}
     app = FastAPI(title="OBLITERATUS Swarm Coordinator", version=__version__)
     app.state.store = store
@@ -165,7 +193,7 @@ def create_coordinator_app(
 
     @app.post("/v1/workers/register")
     def register_worker(req: WorkerRegisterRequest) -> dict[str, Any]:
-        req.verify("register", req.pubkey)
+        req.verify("register", req.pubkey, replays)
         try:
             return store.register_worker(
                 pubkey=req.pubkey,
@@ -180,7 +208,7 @@ def create_coordinator_app(
     @app.post("/v1/workers/poll")
     def poll_work(req: WorkerPollRequest) -> dict[str, Any]:
         try:
-            req.verify("poll", store.get_worker_pubkey(req.worker_id))
+            req.verify("poll", store.get_worker_pubkey(req.worker_id), replays)
             task = store.claim_next_task(
                 study_id=req.study_id,
                 worker_id=req.worker_id,

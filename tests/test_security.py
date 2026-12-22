@@ -146,6 +146,11 @@ def test_worker_requests_require_the_device_key(tmp_path: Path) -> None:
     assert client.post("/v1/workers/poll", json=stale).status_code == 401
     assert app.state.store.heartbeat(lease["lease_id"], progress_pct=5.0) is True
 
+    # Optional fields may be left out; the signature covers exactly what was sent. A captured request works once.
+    minimal = worker.sign_request("poll", body)
+    assert client.post("/v1/workers/poll", json=minimal).status_code == 200
+    assert client.post("/v1/workers/poll", json=minimal).status_code == 401
+
     # Re-registering a public key without holding it used to rewrite its host_id.
     reg = {"pubkey": worker.keypair.public_hex, "host_id": "evil", "display_name": "evil", "capabilities": {}, "limits": {}}
     assert client.post("/v1/workers/register", json=reg).status_code in (401, 422)
@@ -192,6 +197,15 @@ def test_manifest_rejects_values_that_escape_worker_directories(kwargs: dict[str
 def test_unknown_method_is_rejected_instead_of_silently_running_failspy() -> None:
     with pytest.raises(ValueError, match="surgcal"):
         _study(methods=["surgcal"])
+
+
+def test_loaded_manifest_with_an_unknown_method_is_rejected() -> None:
+    raw = _study().model_dump(mode="json")
+    raw["spec"]["workflow"]["methods"] = ["failspey"]
+    with pytest.raises(ValueError, match="failspey"):
+        OblitStudy.model_validate(raw)
+    raw["spec"]["workflow"]["custom_method_params"] = {"failspey": {"n_directions": 1}}
+    OblitStudy.model_validate(raw)
 
 
 def test_hf_token_is_never_sent_to_mirrors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,6 +339,18 @@ def test_gui_rejects_dns_rebinding_and_cross_origin_requests(tmp_path: Path) -> 
     assert client.post("/api/worker/pause", headers={"Origin": "https://attacker.example"}).status_code == 403
     assert client.post("/api/worker/pause", headers={"Origin": "null"}).status_code == 403
     assert client.post("/api/worker/pause", headers={"Origin": LOCAL}).status_code == 200
+
+
+def test_gui_bound_to_all_interfaces_still_rejects_dns_rebinding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from oblit_swarm import gui
+
+    apps: list[Any] = []
+    monkeypatch.setattr(gui.uvicorn, "run", lambda app, **kwargs: apps.append(app))
+    gui.launch_gui(tmp_path / "d", host="0.0.0.0", open_browser=False, allowed_hosts=["swarm.example"])
+    client = TestClient(apps[0])
+    for name, expected in (("rebind.attacker.example", 403), ("192.168.1.20", 200), ("[fd00::1]", 200), ("swarm.example", 200)):
+        headers = {"Host": f"{name}:8765", "Origin": f"http://{name}:8765"}
+        assert client.post("/api/worker/pause", headers=headers).status_code == expected, name
 
 
 def test_gui_sandboxes_tracker_supplied_report_html(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

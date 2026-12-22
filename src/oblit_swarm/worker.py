@@ -7,6 +7,7 @@ import platform
 import socket
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -183,8 +184,8 @@ class SwarmWorker:
         return "cpu"
 
     def sign_request(self, action: str, body: dict[str, Any], *, issued_at: int | None = None) -> dict[str, Any]:
-        """Add a timestamp and device-key signature so nobody else can act as this worker."""
-        signed = {**body, "issued_at": int(time.time()) if issued_at is None else issued_at}
+        """Add a timestamp, nonce, and device-key signature so nobody else can act as this worker."""
+        signed = {**body, "issued_at": int(time.time()) if issued_at is None else issued_at, "nonce": uuid.uuid4().hex}
         signature = self.keypair.sign_object(WORKER_REQUEST_SIG_DOMAIN, {"action": action, **signed})
         return {**signed, "signature": signature}
 
