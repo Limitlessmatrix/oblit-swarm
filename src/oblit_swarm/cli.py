@@ -9,7 +9,6 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 from typing import Sequence
 
 import httpx
@@ -21,7 +20,8 @@ from oblit_swarm.crypto import KeyPair
 from oblit_swarm.gui import launch_gui
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.resources import ResourceLimits, verify_partial_gpu_limit
-from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
+from oblit_swarm.spec import RoutingBlock, describe_study, load_oblit, printable, rotate_routing, save_oblit, sign_study
+from oblit_swarm.store import CoordinatorStore
 from oblit_swarm.worker import SwarmWorker
 
 
@@ -256,26 +256,6 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def _printable(text: str) -> str:
-    """Keep untrusted text from moving the cursor or hiding lines in the terminal."""
-    return "".join(c if c.isprintable() else "?" for c in text)
-
-
-def _describe_study(study: OblitStudy, trusted: bool) -> str:
-    spec = study.spec
-    prompts = [*spec.workflow.harmful_prompts, *spec.workflow.harmless_prompts, *spec.workflow.eval_prompts]
-    hosts = {urlsplit(u).hostname for u in [*study.routing.trackers, *study.routing.mirrors, *(s.url for s in spec.model.shards if s.url)]}
-    lines = [
-        f"Study:    {spec.title}",
-        f"Signer:   {spec.org_name} [{study.signatures.org_pubkey[:16]}] " + ("(trusted key)" if trusted else "(UNKNOWN key: the name is not verified)"),
-        f"Model:    {spec.model.repo} @ {spec.model.revision}",
-        f"Workflow: {spec.workflow.kind} ({', '.join(spec.workflow.methods)})",
-        f"Prompts:  {len(prompts)}, for example {prompts[0][:100]!r}" if prompts else "Prompts:  0",
-        f"Contacts: {', '.join(sorted(h for h in {*hosts, 'huggingface.co'} if h))}",
-    ]
-    return "\n".join(_printable(line) for line in lines)
-
-
 def _status_printer() -> Callable[[dict[str, Any]], None]:
     """Print each new state or error once."""
     last: dict[str, Any] = {}
@@ -283,12 +263,12 @@ def _status_printer() -> Callable[[dict[str, Any]], None]:
     def show(status: dict[str, Any]) -> None:
         error = status.get("last_error")
         if error and error != last.get("error"):
-            print(f"[error] {_printable(error)}", file=sys.stderr, flush=True)
+            print(f"[error] {printable(error)}", file=sys.stderr, flush=True)
         last["error"] = error
         step = (status["state"], status.get("current_task"))
         if status["state"] != "error" and step != last.get("step"):
             last["step"] = step
-            print(_printable(f"[{step[0]}] {step[1] or status.get('stage_note') or ''}").rstrip(), file=sys.stderr, flush=True)
+            print(printable(f"[{step[0]}] {step[1] or status.get('stage_note') or ''}").rstrip(), file=sys.stderr, flush=True)
 
     return show
 
@@ -296,7 +276,7 @@ def _status_printer() -> Callable[[dict[str, Any]], None]:
 def _cmd_join(args: argparse.Namespace) -> int:
     trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
-    print(_describe_study(study, trusted=bool(trusted)), file=sys.stderr)
+    print(describe_study(study, trusted=bool(trusted)), file=sys.stderr)
     if not trusted and not args.yes and sys.stdin.isatty():
         if input("Join this study? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
@@ -322,7 +302,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
     )
     res = worker.run_until_complete(max_idle_polls=args.max_idle_polls)
     print(json.dumps(res, indent=2))
-    return 0
+    return 1 if res.get("status") == "failed" else 0
 
 
 def _cmd_gui(args: argparse.Namespace) -> int:
@@ -342,6 +322,15 @@ def _cmd_gui(args: argparse.Namespace) -> int:
 
 def _cmd_verify_gpu(args: argparse.Namespace) -> int:
     print(json.dumps(verify_partial_gpu_limit(target_pct=args.target_pct, duration_s=args.duration), indent=2))
+    return 0
+
+
+def _cmd_retry_failed(args: argparse.Namespace) -> int:
+    if not (Path(args.data_dir) / "coordinator.sqlite").is_file():
+        print(f"no coordinator data in {args.data_dir}", file=sys.stderr)
+        return 1
+    tasks = CoordinatorStore(Path(args.data_dir)).retry_failed_tasks(args.study_id)
+    print(json.dumps({"study_id": args.study_id, "reopened_tasks": tasks}, indent=2))
     return 0
 
 
@@ -424,6 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--local-studies-only", action="store_true")
     p_srv.add_argument("--max-blob-gb", type=float, default=32.0, help="Reject task output uploads larger than this")
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_retry = sub.add_parser("retry-failed", help="Reopen the failed tasks of a study on this coordinator")
+    p_retry.add_argument("study_id", help="Study ID (sha256:...)")
+    p_retry.add_argument("--data-dir", default=str(_default_state_dir() / "coordinator"))
+    p_retry.set_defaults(func=_cmd_retry_failed)
 
     p_join = sub.add_parser("join", help="Join a signed .oblit study as a worker")
     p_join.add_argument("file")

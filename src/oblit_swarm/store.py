@@ -20,6 +20,8 @@ from oblit_swarm.spec import OblitStudy, verify_study
 RECEIPT_SIG_DOMAIN = "oblit.receipt.v1"
 WORKER_REQUEST_SIG_DOMAIN = "oblit.worker-request.v1"
 _PUBKEY_RE = re.compile(r"[0-9a-f]{64}")
+# Receipts a disputed task may collect beyond witness_target before it fails.
+MAX_TIE_BREAKERS = 3
 
 
 def _needed_slots(task: sqlite3.Row, receipt_count: int) -> int:
@@ -53,6 +55,8 @@ class CoordinatorStore:
                 con.execute("ALTER TABLE studies ADD COLUMN registered_by_email TEXT")
             if "org_pubkey" not in cols:
                 con.execute("ALTER TABLE studies ADD COLUMN org_pubkey TEXT")
+            if "upload_digest" not in {r["name"] for r in con.execute("PRAGMA table_info(leases)").fetchall()}:
+                con.execute("ALTER TABLE leases ADD COLUMN upload_digest TEXT")
 
     def register_study(
         self,
@@ -211,6 +215,9 @@ class CoordinatorStore:
                 con.execute("ROLLBACK")
                 raise KeyError(f"unregistered worker: {worker_id}")
             con.execute("UPDATE workers SET last_seen_at=?, limits_json=? WHERE worker_id=?", (now, json.dumps(limits), worker_id))
+            if con.execute("SELECT status FROM studies WHERE study_id=?", (study_id,)).fetchone()["status"] == "failed":
+                con.execute("COMMIT")
+                return None  # the study cannot finish, so do not spend anyone's compute on it
 
             # A single SwarmWorker executes one task at a time; deactivate any orphaned prior lease from this worker.
             stale_own = con.execute(
@@ -258,7 +265,7 @@ class CoordinatorStore:
                     (study_id, tid),
                 ).fetchall()
                 prior_receipts = con.execute(
-                    "SELECT worker_id, host_id FROM receipts WHERE study_id=? AND task_id=?",
+                    "SELECT worker_id, host_id FROM receipts WHERE study_id=? AND task_id=? AND accepted=1",
                     (study_id, tid),
                 ).fetchall()
 
@@ -296,7 +303,7 @@ class CoordinatorStore:
                 (study_id, best_row["task_id"]),
             ).fetchone()[0]
             receipts_now = con.execute(
-                "SELECT COUNT(*) FROM receipts WHERE study_id=? AND task_id=?",
+                "SELECT COUNT(*) FROM receipts WHERE study_id=? AND task_id=? AND accepted=1",
                 (study_id, best_row["task_id"]),
             ).fetchone()[0]
             needed_slots = _needed_slots(best_row, receipts_now)
@@ -398,7 +405,7 @@ class CoordinatorStore:
             # Each witness counts once. Without this, one worker could resubmit a single lease until
             # it met the quorum alone. Late receipts from reaped leases are still welcome otherwise.
             for prior in con.execute(
-                "SELECT worker_id, host_id FROM receipts WHERE study_id=? AND task_id=?",
+                "SELECT worker_id, host_id FROM receipts WHERE study_id=? AND task_id=? AND accepted=1",
                 (lease["study_id"], lease["task_id"]),
             ).fetchall():
                 if prior["worker_id"] == lease["worker_id"]:
@@ -435,7 +442,7 @@ class CoordinatorStore:
                 (lease["study_id"], lease["task_id"]),
             ).fetchone()
             all_receipts = con.execute(
-                "SELECT * FROM receipts WHERE study_id=? AND task_id=? ORDER BY created_at ASC",
+                "SELECT * FROM receipts WHERE study_id=? AND task_id=? AND accepted=1 ORDER BY created_at ASC",
                 (lease["study_id"], lease["task_id"]),
             ).fetchall()
 
@@ -477,6 +484,12 @@ class CoordinatorStore:
                 )
                 self._maybe_spawn_next_bayesian_wave(con, study, now)
                 unlocked = self._promote_dependents(con, lease["study_id"], now)
+                # A late receipt can still settle a failed task.
+                con.execute(
+                    """UPDATE studies SET status='active' WHERE study_id=? AND status='failed'
+                       AND NOT EXISTS (SELECT 1 FROM tasks WHERE study_id=studies.study_id AND status='failed')""",
+                    (lease["study_id"],),
+                )
                 # Mark study completed if all tasks verified.
                 remaining = con.execute(
                     "SELECT COUNT(*) FROM tasks WHERE study_id=? AND status != 'verified'",
@@ -485,7 +498,11 @@ class CoordinatorStore:
                 if remaining == 0:
                     con.execute("UPDATE studies SET status='completed' WHERE study_id=?", (lease["study_id"],))
             elif not settled:
-                new_status = "disputed" if len(all_receipts) >= target else "pending"
+                if len(all_receipts) >= target + MAX_TIE_BREAKERS:
+                    new_status = "failed"
+                    con.execute("UPDATE studies SET status='failed' WHERE study_id=?", (lease["study_id"],))
+                else:
+                    new_status = "disputed" if len(all_receipts) >= target else "pending"
                 con.execute(
                     "UPDATE tasks SET status=?, updated_at=? WHERE study_id=? AND task_id=?",
                     (new_status, now, lease["study_id"], lease["task_id"]),
@@ -499,6 +516,49 @@ class CoordinatorStore:
             "canonical_blob_digest": canonical_digest,
             "unlocked_tasks": unlocked,
         }
+
+    def retry_failed_tasks(self, study_id: str) -> list[str]:
+        """Reopen failed tasks for new witnesses. Their old receipts are kept but no longer count."""
+        now = time.time()
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT 1 FROM studies WHERE study_id=?", (study_id,)).fetchone() is None:
+                con.execute("ROLLBACK")
+                raise KeyError(f"unknown study: {study_id}")
+            failed = [
+                r["task_id"]
+                for r in con.execute(
+                    "SELECT task_id FROM tasks WHERE study_id=? AND status='failed' ORDER BY task_id", (study_id,)
+                ).fetchall()
+            ]
+            for task_id in failed:
+                con.execute("UPDATE receipts SET accepted=0 WHERE study_id=? AND task_id=?", (study_id, task_id))
+                con.execute("UPDATE leases SET active=0 WHERE study_id=? AND task_id=?", (study_id, task_id))
+                con.execute(
+                    "UPDATE tasks SET status='pending', updated_at=? WHERE study_id=? AND task_id=?", (now, study_id, task_id)
+                )
+            con.execute("UPDATE studies SET status='active' WHERE study_id=? AND status='failed'", (study_id,))
+            con.execute("COMMIT")
+        return failed
+
+    def authorize_upload(self, lease_id: str, digest: str) -> None:
+        """Reserve the one output a lease may upload; repeating the same upload is allowed."""
+        with self._connect() as con:
+            cur = con.execute(
+                "UPDATE leases SET upload_digest=? WHERE lease_id=? AND (upload_digest IS NULL OR upload_digest=?)",
+                (digest, lease_id, digest),
+            )
+        if cur.rowcount == 0:
+            raise ValueError("this lease already uploaded a different output")
+
+    def get_lease_pubkey(self, lease_id: str) -> str:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT w.pubkey FROM leases l JOIN workers w ON w.worker_id=l.worker_id WHERE l.lease_id=?", (lease_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown lease: {lease_id}")
+        return row["pubkey"]
 
     def _maybe_spawn_next_bayesian_wave(self, con: sqlite3.Connection, study: OblitStudy, now: float) -> None:
         """Dynamically insert the next Bayesian Pareto trial wave once the current wave settles."""
@@ -719,7 +779,7 @@ class CoordinatorStore:
             st = t["status"]
             sg = t["stage"]
             by_status[st] = by_status.get(st, 0) + 1
-            by_stage.setdefault(sg, {"total": 0, "verified": 0, "leased": 0, "pending": 0, "blocked": 0, "disputed": 0})
+            by_stage.setdefault(sg, {"total": 0, "verified": 0, "leased": 0, "pending": 0, "blocked": 0, "disputed": 0, "failed": 0})
             by_stage[sg]["total"] += 1
             if st in by_stage[sg]:
                 by_stage[sg][st] += 1

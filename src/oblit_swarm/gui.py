@@ -25,7 +25,7 @@ from oblit_swarm.methods import METHOD_CONFIGS
 from oblit_swarm.prompts import list_dataset_sources
 from oblit_swarm.research_flows import REPORT_HEADERS
 from oblit_swarm.resources import ResourceLimits, detect_host_capabilities, verify_partial_gpu_limit
-from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, save_oblit, sign_study, verify_study
+from oblit_swarm.spec import OblitStudy, RoutingBlock, describe_study, load_oblit, save_oblit, sign_study, verify_study
 from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import STUDY_PRESETS, TOURNEY_METHODS, WORKFLOW_DEFINITIONS
 
@@ -64,6 +64,7 @@ class JoinRequest(BaseModel):
     display_name: str | None = None
     host_id: str | None = None
     export_dir: str | None = None
+    confirmed_signature: str | None = None
 
 
 class AuthorPreviewRequest(BaseModel):
@@ -154,6 +155,10 @@ class DesktopController:
             self.study_path = None
         return study
 
+    def _signer_is_known(self, study: OblitStudy) -> bool:
+        """Loading enforces pinned keys, so with pins every open study is trusted."""
+        return self.trusted_org_pubkeys is not None or study.signatures.org_pubkey == self.org_key.public_hex
+
     def join(
         self,
         limits: ResourceLimits,
@@ -162,10 +167,14 @@ class DesktopController:
         display_name: str | None = None,
         host_id: str | None = None,
         export_dir: str | None = None,
+        confirmed_signature: str | None = None,
     ) -> dict[str, Any]:
+        """Join the open study. An unknown signer needs the routing signature of the study the participant confirmed."""
         with self._lock:
             if self.study is None:
                 raise ValueError("open a verified .oblit study before joining")
+            if not self._signer_is_known(self.study) and confirmed_signature != self.study.signatures.routing_sig:
+                raise ValueError("the signer of this study is unknown; review the study and confirm before joining")
             if limits.gpu_compute_pct < 100 and self.capabilities["gpu"]["available"]:
                 if not (self.partial_gpu_receipt and self.partial_gpu_receipt.get("verified")):
                     raise ValueError("verify partial GPU compute limit under sustained load before selecting <100%")
@@ -256,7 +265,9 @@ class DesktopController:
                 "org_name": study.spec.org_name,
                 "org_pubkey_fp": study.signatures.org_pubkey[:16],
                 "issued_by_email": study.spec.issued_by_email,
-                "trusted": self.trusted_org_pubkeys is not None,  # loading enforces the pinned keys
+                "trusted": self._signer_is_known(study),
+                "description": describe_study(study, trusted=self._signer_is_known(study)),
+                "confirm_signature": study.signatures.routing_sig,
             }
         return {
             "version": __version__,
@@ -354,6 +365,7 @@ def create_gui_app(
                 display_name=req.display_name,
                 host_id=req.host_id,
                 export_dir=req.export_dir,
+                confirmed_signature=req.confirmed_signature,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

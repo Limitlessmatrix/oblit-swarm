@@ -11,7 +11,8 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from oblit_swarm import __version__
 from oblit_swarm.crypto import verify_object
@@ -21,6 +22,7 @@ from oblit_swarm.store import WORKER_REQUEST_SIG_DOMAIN, CoordinatorStore
 
 MAX_REQUEST_AGE_SECONDS = 600
 DEFAULT_MAX_BLOB_BYTES = 32 * 1024**3
+UPLOAD_HEADER = "X-Oblit-Upload"
 
 
 class ReplayGuard:
@@ -76,6 +78,14 @@ class WorkerPollRequest(SignedWorkerRequest):
     worker_id: str
     limits: dict[str, Any]
     cached_shards: list[str] = Field(default_factory=list)
+
+
+class BlobUploadRequest(SignedWorkerRequest):
+    """Sent as JSON in UPLOAD_HEADER, because the request body is the blob itself."""
+
+    lease_id: str
+    digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    size_bytes: int = Field(ge=0)
 
 
 class HeartbeatRequest(BaseModel):
@@ -248,6 +258,23 @@ def create_coordinator_app(
 
     @app.put("/v1/blobs")
     async def upload_blob(request: Request) -> dict[str, Any]:
+        try:
+            upload = BlobUploadRequest.model_validate_json(request.headers.get(UPLOAD_HEADER, ""))
+        except ValidationError as exc:
+            raise HTTPException(status_code=401, detail=f"uploads need a signed {UPLOAD_HEADER} header") from exc
+
+        def authorize() -> None:
+            try:
+                upload.verify("upload", store.get_lease_pubkey(upload.lease_id), replays)
+                if upload.size_bytes > max_blob_bytes:
+                    raise HTTPException(status_code=413, detail=f"blob exceeds {max_blob_bytes} bytes")
+                store.authorize_upload(upload.lease_id, upload.digest)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        await run_in_threadpool(authorize)
         tmp = store.blobs.root / f".upload-{uuid.uuid4().hex}.tmp"
         h = hashlib.sha256()
         total = 0
@@ -255,11 +282,13 @@ def create_coordinator_app(
             with tmp.open("wb") as f:
                 async for chunk in request.stream():
                     total += len(chunk)
-                    if total > max_blob_bytes:
-                        raise HTTPException(status_code=413, detail=f"blob exceeds {max_blob_bytes} bytes")
+                    if total > upload.size_bytes:
+                        raise HTTPException(status_code=413, detail="blob is larger than its signed size")
                     f.write(chunk)
                     h.update(chunk)
             digest = "sha256:" + h.hexdigest()
+            if digest != upload.digest:
+                raise HTTPException(status_code=400, detail="blob does not match its signed digest")
             store.blobs.put_file(tmp, digest)
             return {"digest": digest, "bytes": total}
         except BaseException:  # includes cancellation when the client disconnects mid-upload

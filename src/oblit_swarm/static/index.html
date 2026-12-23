@@ -183,7 +183,10 @@ async function openFile(input) {
 async function joinStudy() {
   const box = document.getElementById('workerErr'); box.classList.add('hidden');
   try {
+    const sig = (await (await fetch('/api/state')).json()).study_signer;
+    if (sig && !sig.trusted && !confirm(`${sig.description}\n\nThe signer of this study is unknown. Join anyway?`)) return;
     await postApi('/api/worker/join', {
+      confirmed_signature: sig ? sig.confirm_signature : null,
       limits: {
         cpu_cores: parseFloat(document.getElementById('limCpu').value),
         ram_gb: parseFloat(document.getElementById('limRam').value),
@@ -319,11 +322,12 @@ async function refresh() {
   if (r) {
     document.getElementById('studyBar').style.width = `${r.progress_pct}%`;
     const rows = Object.entries(r.stages).map(([sg, m]) =>
-      `<tr><td>${esc(sg)}</td><td>${esc(m.verified)}/${esc(m.total)}</td><td>${esc(m.leased)}</td><td>${esc(m.pending)}</td><td>${esc(m.disputed || 0)}</td><td>${esc(m.blocked)}</td></tr>`
+      `<tr><td>${esc(sg)}</td><td>${esc(m.verified)}/${esc(m.total)}</td><td>${esc(m.leased)}</td><td>${esc(m.pending)}</td><td>${esc(m.disputed || 0)}</td><td>${esc(m.failed || 0)}</td><td>${esc(m.blocked)}</td></tr>`
     ).join('');
     document.getElementById('stageTable').innerHTML =
       `<p>Study status: <strong>${esc(r.status)}</strong> (${esc(r.verified_tasks)}/${esc(r.total_tasks)} tasks, ${esc(r.progress_pct)}%, ${esc(r.receipts)} signed receipts)</p>` +
-      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Disputed</th><th>Blocked</th></tr>${rows}</table>`;
+      (r.status === 'failed' ? '<p><span class="pill err">Failed</span> Witnesses did not agree on a task. The coordinator operator can reopen it with <code>oblit retry-failed</code>.</p>' : '') +
+      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Disputed</th><th>Failed</th><th>Blocked</th></tr>${rows}</table>`;
   }
   const rr = st.remote_results;
   if (rr) {

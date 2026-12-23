@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import http.server
+import json
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -12,9 +14,9 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from oblit_swarm import shard_cache
+from oblit_swarm import cli, gui, shard_cache
 from oblit_swarm.coordinator import create_coordinator_app
-from oblit_swarm.crypto import KeyPair
+from oblit_swarm.crypto import KeyPair, sha256_bytes
 from oblit_swarm.gui import create_gui_app
 from oblit_swarm.hf_planner import build_study_spec, plan_partitions
 from oblit_swarm.resources import ResourceLimits
@@ -122,6 +124,67 @@ def test_disputed_task_keeps_accepting_tie_breakers(tmp_path: Path) -> None:
     assert _submit(store, kp, lease, b'{"v": 0}')["settled"] is True
 
 
+def _fail_first_task(store: CoordinatorStore, study: OblitStudy) -> str:
+    """Let five witnesses disagree on one task: two regular ones and three tie-breakers."""
+    task_id = ""
+    for i in range(5):
+        kp, wid = _join(store, f"h{i}")
+        lease = store.claim_next_task(study_id=study.study_id, worker_id=wid, limits=LIMITS)
+        assert lease is not None and store.get_study_status(study.study_id)["status"] == "active"
+        task_id = task_id or lease["task_id"]
+        assert lease["task_id"] == task_id
+        _submit(store, kp, lease, b'{"v": %d}' % i)
+    return task_id
+
+
+def test_task_without_agreement_fails_the_study_and_can_be_retried(tmp_path: Path) -> None:
+    store = CoordinatorStore(tmp_path / "c")
+    study = _study(witness_count=2)
+    store.register_study(study)
+    task_id = _fail_first_task(store, study)
+    status = store.get_study_status(study.study_id)
+    assert store.get_task(study.study_id, task_id)["status"] == "failed"
+    assert status["status"] == "failed" and status["counts_by_status"]["failed"] == 1
+    _, wid = _join(store, "h9")
+    assert store.claim_next_task(study_id=study.study_id, worker_id=wid, limits=LIMITS) is None
+
+    assert cli.main(["retry-failed", study.study_id, "--data-dir", str(tmp_path / "c")]) == 0
+    assert store.get_study_status(study.study_id)["status"] == "active"
+    for i in range(2):  # hosts that already took part may try again, and old receipts do not count
+        kp, wid = _join(store, f"h{i}")
+        lease = store.claim_next_task(study_id=study.study_id, worker_id=wid, limits=LIMITS)
+        assert lease is not None and lease["task_id"] == task_id
+        assert _submit(store, kp, lease, b'{"v": 4}')["settled"] is (i == 1)
+
+
+def test_late_receipt_can_settle_a_failed_task(tmp_path: Path) -> None:
+    store = CoordinatorStore(tmp_path / "c", stale_lease_seconds=0.2)
+    study = _study(witness_count=2)
+    store.register_study(study)
+    late_key, late_id = _join(store, "late")
+    late = store.claim_next_task(study_id=study.study_id, worker_id=late_id, limits=LIMITS)
+    assert late is not None
+    time.sleep(0.3)
+    task_id = _fail_first_task(store, study)
+    assert late["task_id"] == task_id
+    assert _submit(store, late_key, late, b'{"v": 0}')["settled"] is True
+    assert store.get_study_status(study.study_id)["status"] == "active"
+
+
+def test_worker_stops_when_the_study_failed(tmp_path: Path) -> None:
+    app = create_coordinator_app(tmp_path / "c")
+    study = _study(witness_count=2)
+    app.state.store.register_study(study)
+    _fail_first_task(app.state.store, study)
+    worker = SwarmWorker(study, state_dir=tmp_path / "w", limits=ResourceLimits.from_dict(LIMITS), poll_interval_s=0.01)
+    worker._select_tracker = lambda client: ""  # type: ignore[method-assign]
+    worker.run_once = lambda client: None  # type: ignore[method-assign]
+    worker._active_tracker = ""
+    worker._coordinator_client = lambda timeout: TestClient(app)  # type: ignore[method-assign]
+    assert worker.run_until_complete(max_idle_polls=20)["status"] == "failed"
+    assert "failed" in worker.get_status()["stage_note"]
+
+
 # --- coordinator HTTP surface ---------------------------------------------
 
 
@@ -168,9 +231,60 @@ def test_register_rejects_malformed_pubkey(tmp_path: Path) -> None:
 def test_blob_upload_is_bounded(tmp_path: Path) -> None:
     app = create_coordinator_app(tmp_path / "c", max_blob_bytes=1000)
     client = TestClient(app)
-    assert client.put("/v1/blobs", content=b"x" * 1000).status_code == 200
-    assert client.put("/v1/blobs", content=b"x" * 1001).status_code == 413
+    worker, lease = _lease(app, client, tmp_path)
+    assert _upload(client, worker, lease, b"x" * 1001).status_code == 413
+    assert _upload(client, worker, lease, b"x" * 1000).status_code == 200
     assert not list(app.state.store.blobs.root.glob(".upload-*"))
+
+
+def _lease(app: Any, client: Any, tmp_path: Path) -> tuple[SwarmWorker, str]:
+    study = _study()
+    app.state.store.register_study(study)
+    worker = SwarmWorker(study, state_dir=tmp_path / "w", limits=ResourceLimits.from_dict(LIMITS))
+    worker._active_tracker = ""
+    worker.register(client)
+    lease = app.state.store.claim_next_task(study_id=study.study_id, worker_id=worker.worker_id, limits=LIMITS)
+    assert lease is not None
+    return worker, lease["lease_id"]
+
+
+def _upload(client: Any, signer: SwarmWorker, lease_id: str, data: bytes, **claims: Any) -> Any:
+    body = {"lease_id": lease_id, "digest": sha256_bytes(data), "size_bytes": len(data), **claims}
+    return client.put("/v1/blobs", content=data, headers={"X-Oblit-Upload": json.dumps(signer.sign_request("upload", body))})
+
+
+def test_uploads_need_a_signature_from_the_lease_holder(tmp_path: Path) -> None:
+    app = create_coordinator_app(tmp_path / "c")
+    client = TestClient(app)
+    worker, lease = _lease(app, client, tmp_path)
+    stranger = SwarmWorker(_study(), state_dir=tmp_path / "stranger")
+
+    assert client.put("/v1/blobs", content=b"x").status_code == 401
+    assert client.put("/v1/blobs", content=b"x", headers={"X-Oblit-Upload": "{}"}).status_code == 401
+    assert _upload(client, stranger, lease, b"x").status_code == 401
+    assert _upload(client, worker, "no-such-lease", b"x").status_code == 404
+    assert not list(app.state.store.blobs.root.rglob("*"))
+
+
+def test_upload_must_match_what_was_signed_and_is_limited_to_one_output(tmp_path: Path) -> None:
+    app = create_coordinator_app(tmp_path / "c")
+    client = TestClient(app)
+    worker, lease = _lease(app, client, tmp_path)
+    assert _upload(client, worker, lease, b"real", size_bytes=2).status_code == 413
+    assert _upload(client, worker, lease, b"fake", digest=sha256_bytes(b"real")).status_code == 400
+    assert not [p for p in app.state.store.blobs.root.rglob("*") if p.is_file()]
+    assert _upload(client, worker, lease, b"real").status_code == 200
+    assert _upload(client, worker, lease, b"real").status_code == 200  # a retry after a lost reply
+    assert _upload(client, worker, lease, b"more").status_code == 409
+
+
+def test_existing_coordinator_database_gets_the_upload_column(tmp_path: Path) -> None:
+    CoordinatorStore(tmp_path / "c")
+    with sqlite3.connect(tmp_path / "c" / "coordinator.sqlite") as con:
+        con.execute("ALTER TABLE leases DROP COLUMN upload_digest")
+    store = CoordinatorStore(tmp_path / "c")
+    with pytest.raises(ValueError):
+        store.authorize_upload("missing", "sha256:" + "0" * 64)
 
 
 # --- manifest and shard download ------------------------------------------
@@ -352,6 +466,54 @@ def test_gui_bound_to_all_interfaces_still_rejects_dns_rebinding(tmp_path: Path,
     for name, expected in (("rebind.attacker.example", 403), ("192.168.1.20", 200), ("[fd00::1]", 200), ("swarm.example", 200)):
         headers = {"Host": f"{name}:8765", "Origin": f"http://{name}:8765"}
         assert client.post("/api/worker/pause", headers=headers).status_code == expected, name
+
+
+def test_gui_asks_before_joining_a_study_from_an_unknown_signer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    joined: list[OblitStudy] = []
+
+    class FakeWorker:
+        def __init__(self, study: OblitStudy, **kwargs: Any) -> None:
+            joined.append(study)
+
+        def run_until_complete(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def get_status(self) -> dict[str, Any]:
+            return {"state": "idle"}
+
+    monkeypatch.setattr(gui, "SwarmWorker", FakeWorker)
+    monkeypatch.setattr(gui.httpx, "get", lambda *a, **k: pytest.fail("no tracker needed"))
+    app = create_gui_app(tmp_path / "ui")
+    client = TestClient(app, base_url=LOCAL)
+    first, second = _study(title="First"), _study(title="Second")
+    limits = {"limits": LIMITS}
+
+    client.post("/api/study/open", json={"content": first.model_dump(mode="json")})
+    monkeypatch.setattr(gui.httpx, "get", lambda *a, **k: httpx.Response(503))
+    signer = client.get("/api/state").json()["study_signer"]
+    assert signer["trusted"] is False and "UNKNOWN key" in signer["description"] and "tracker.example" in signer["description"]
+    refused = client.post("/api/worker/join", json=limits)
+    assert refused.status_code == 400 and "unknown" in refused.json()["detail"]
+
+    # Consent covers one signed study, not whatever is open by the time the request arrives.
+    consent = {**limits, "confirmed_signature": signer["confirm_signature"]}
+    client.post("/api/study/open", json={"content": second.model_dump(mode="json")})
+    assert client.post("/api/worker/join", json=consent).status_code == 400
+    assert not joined
+    client.post("/api/study/open", json={"content": first.model_dump(mode="json")})
+    assert client.post("/api/worker/join", json=consent).status_code == 200
+
+    # The app's own studies and pinned signers need no question.
+    own = sign_study(second.spec, second.routing, app.state.controller.org_key)
+    client.post("/api/study/open", json={"content": own.model_dump(mode="json")})
+    assert client.post("/api/worker/join", json=limits).status_code == 200
+    pinned = TestClient(create_gui_app(tmp_path / "ui2", trusted_org_pubkeys={first.signatures.org_pubkey}), base_url=LOCAL)
+    pinned.post("/api/study/open", json={"content": first.model_dump(mode="json")})
+    assert pinned.post("/api/worker/join", json=limits).status_code == 200
+    assert len(joined) == 3
 
 
 def test_gui_sandboxes_tracker_supplied_report_html(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

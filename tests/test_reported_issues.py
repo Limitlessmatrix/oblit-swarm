@@ -31,7 +31,7 @@ from oblit_swarm.hf_planner import build_study_spec, plan_partitions
 from oblit_swarm.research_flows import generate_study_report
 from oblit_swarm.resources import ResourceLimits
 from oblit_swarm.shard_cache import ShardCache
-from oblit_swarm.spec import ModelSpec, OblitStudy, RoutingBlock, ShardSpec, require_path_component, save_oblit, sign_study
+from oblit_swarm.spec import ModelSpec, OblitStudy, RoutingBlock, ShardSpec, describe_study, require_path_component, save_oblit, sign_study
 from oblit_swarm.stage import PartitionStage
 from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import SUPPORTED_ARCHITECTURES
@@ -107,10 +107,10 @@ def server() -> Iterator[tuple[str, dict[str, Any]]]:
 
 def test_join_describes_the_study_and_marks_unknown_signers() -> None:
     study = _study(title="Nice\x1b[2Jstudy\nSigner:   Trusted (trusted key)")
-    text = cli._describe_study(study, trusted=False)
+    text = describe_study(study, trusted=False)
     assert "UNKNOWN key" in text and "tracker.example" in text and "example/T" in text
     assert "\x1b" not in text and len(text.splitlines()) == 6
-    assert "UNKNOWN" not in cli._describe_study(study, trusted=True)
+    assert "UNKNOWN" not in describe_study(study, trusted=True)
 
 
 def test_join_asks_before_running_a_study_from_an_unknown_signer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -301,3 +302,23 @@ def load_oblit(path: Path, *, trusted_org_pubkeys: set[str] | None = None) -> Ob
     study = OblitStudy.model_validate(raw)
     verify_study(study, trusted_org_pubkeys=trusted_org_pubkeys)
     return study
+
+
+def printable(text: str) -> str:
+    """Keep untrusted text from moving the cursor or hiding lines in the terminal."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def describe_study(study: OblitStudy, trusted: bool) -> str:
+    spec = study.spec
+    prompts = [*spec.workflow.harmful_prompts, *spec.workflow.harmless_prompts, *spec.workflow.eval_prompts]
+    hosts = {urlsplit(u).hostname for u in [*study.routing.trackers, *study.routing.mirrors, *(s.url for s in spec.model.shards if s.url)]}
+    lines = [
+        f"Study:    {spec.title}",
+        f"Signer:   {spec.org_name} [{study.signatures.org_pubkey[:16]}] " + ("(trusted key)" if trusted else "(UNKNOWN key: the name is not verified)"),
+        f"Model:    {spec.model.repo} @ {spec.model.revision}",
+        f"Workflow: {spec.workflow.kind} ({', '.join(spec.workflow.methods)})",
+        f"Prompts:  {len(prompts)}, for example {prompts[0][:100]!r}" if prompts else "Prompts:  0",
+        f"Contacts: {', '.join(sorted(h for h in {*hosts, 'huggingface.co'} if h))}",
+    ]
+    return "\n".join(printable(line) for line in lines)

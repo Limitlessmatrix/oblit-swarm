@@ -319,9 +319,12 @@ class SwarmWorker:
             output_bytes, metrics = self._execute_assignment(client, assignment, _progress)
             _progress(96.0, "uploading output")
             self._update_status(state="uploading")
-            up = client.put(f"{self._tracker_url()}/v1/blobs", content=output_bytes)
-            up.raise_for_status()
             output_digest = sha256_bytes(output_bytes)
+            ticket = self.sign_request("upload", {"lease_id": lease_id, "digest": output_digest, "size_bytes": len(output_bytes)})
+            up = client.put(
+                f"{self._tracker_url()}/v1/blobs", content=output_bytes, headers={"X-Oblit-Upload": json.dumps(ticket)}
+            )
+            up.raise_for_status()
             if up.json()["digest"] != output_digest:
                 raise ValueError("coordinator returned a different digest for the uploaded output")
 
@@ -651,6 +654,9 @@ class SwarmWorker:
                     continue
                 if st.get("status") == "completed":
                     self._update_status(state="idle", stage_note="study completed")
+                    return st
+                if st.get("status") == "failed":
+                    self._update_status(state="idle", stage_note="study failed: witnesses did not agree on a task")
                     return st
                 idle_polls += 1
                 if max_idle_polls is not None and idle_polls >= max_idle_polls:
