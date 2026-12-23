@@ -297,7 +297,7 @@ async function refresh() {
   const c = st.capabilities;
   const g = c.gpu;
   document.getElementById('hostCaps').textContent =
-    `Host ${c.hostname} (${c.os}/${c.arch}): ${c.cpu_cores} CPUs, ${c.ram_total_gb} GB RAM, ${c.disk_free_gb} GB free disk, GPU: ${g.available ? g.name + ' (' + g.vram_total_gb + ' GB VRAM)' : 'CPU only'}`;
+    `This machine (${c.os}/${c.arch}): ${c.cpu_cores} CPUs, ${c.ram_total_gb} GB RAM, ${c.disk_free_gb} GB free disk, GPU: ${g.available ? g.name + ' (' + g.vram_total_gb + ' GB VRAM)' : 'CPU only'}`;
   document.getElementById('gpuEnforcement').textContent =
     g.available ? `Enforced GPU limits: ${g.enforced_limits.join('; ')} | Partial share verified: ${g.partial_compute_verified}` : 'No CUDA GPU detected.';
   if (st.study) {

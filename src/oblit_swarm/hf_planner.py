@@ -133,7 +133,7 @@ def plan_partitions(
         )
         idx += 1
     # The first and last partitions also hold the embedding and head, so check the final estimates
-    # against what a worker with target_vram_mb (and at least the default 8 GB of RAM) can offer.
+    # against a worker with target_vram_mb of VRAM and as much RAM, but at least the default 8 GB.
     fits = all(p.estimated_vram_mb <= target_vram_mb and p.estimated_ram_mb <= max(target_vram_mb, 8192) for p in partitions)
     if fit_target and not fits and lpp > 1:
         return plan_partitions(

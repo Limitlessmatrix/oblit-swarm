@@ -25,13 +25,13 @@ from cryptography.x509.oid import NameOID
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from oblit_swarm import cli, shard_cache
-from oblit_swarm.crypto import KeyPair
+from oblit_swarm.crypto import KeyPair, sha256_bytes
 from oblit_swarm.dag import build_task_dag
 from oblit_swarm.hf_planner import build_study_spec, plan_partitions
 from oblit_swarm.research_flows import generate_study_report
 from oblit_swarm.resources import ResourceLimits
 from oblit_swarm.shard_cache import ShardCache
-from oblit_swarm.spec import ModelSpec, OblitStudy, RoutingBlock, ShardSpec, save_oblit, sign_study
+from oblit_swarm.spec import ModelSpec, OblitStudy, RoutingBlock, ShardSpec, require_path_component, save_oblit, sign_study
 from oblit_swarm.stage import PartitionStage
 from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import SUPPORTED_ARCHITECTURES
@@ -123,9 +123,42 @@ def test_join_asks_before_running_a_study_from_an_unknown_signer(tmp_path: Path,
 
 def test_default_worker_identity_does_not_reveal_the_host_name(tmp_path: Path) -> None:
     a = SwarmWorker(_study(), state_dir=tmp_path / "worker")
-    b = SwarmWorker(_study(), state_dir=tmp_path / "desktop")
+    b = SwarmWorker(_study(), state_dir=tmp_path / "elsewhere" / "desktop")
     assert a.host_id == b.host_id and len(a.host_id) == 32
+    assert "hostname" not in a.capabilities
     assert socket.gethostname().lower() not in (a.host_id + a.display_name).lower()
+
+
+def test_worker_starts_when_only_its_state_dir_is_writable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open = Path.open
+
+    def guarded(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self.name == "host-id" and "x" in mode and self.parent != tmp_path / "data":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+    a = SwarmWorker(_study(), state_dir=tmp_path / "data")
+    b = SwarmWorker(_study(), state_dir=tmp_path / "data")
+    assert a.host_id == b.host_id == (tmp_path / "data" / "host-id").read_text(encoding="utf-8")
+
+
+def test_join_prints_a_line_when_a_task_completes(tmp_path: Path, capsys: pytest.CaptureFixture[str], server: tuple[str, dict[str, Any]]) -> None:
+    study = _study()
+    w = SwarmWorker(study, state_dir=tmp_path / "w", on_status=cli._status_printer())
+    task = next(a for a in _assignments(study))
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/workers/poll":
+            return httpx.Response(200, json={"assignment": {**task, "lease_id": "l"}})
+        if request.url.path == "/v1/blobs":
+            return httpx.Response(200, json={"digest": sha256_bytes(request.content)})
+        return httpx.Response(200, json={"receipt_id": "r", "settled": True})
+
+    w._execute_assignment = lambda *a, **k: (b"out", {})  # type: ignore[method-assign]
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        w.run_once(client)
+    assert f"[idle] completed {task['task_id']}" in capsys.readouterr().err
 
 
 def test_worker_reports_errors_and_keeps_the_last_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,6 +234,22 @@ def test_disk_limit_counts_every_cached_file_and_is_hard(tmp_path: Path, monkeyp
     assert cache.total_bytes() == 0
 
 
+def test_unused_tokenizers_are_evicted_whole_and_used_ones_are_kept(tmp_path: Path) -> None:
+    study = _study()
+    cache = ShardCache(tmp_path / "s", max_bytes=64 * MIB)
+    used, unused = cache._model_dir(study) / "tokenizer", tmp_path / "s" / "other@abc" / "tokenizer"
+    for folder in (used, unused):
+        folder.mkdir(parents=True)
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            (folder / name).write_bytes(b"\0" * MIB)
+    assert cache.ensure_tokenizer_dir(study) == used
+    cache.enforce_budget(61 * MIB)
+    assert len(list(used.iterdir())) == 2 and not list(unused.iterdir())
+    with pytest.raises(OSError, match="disk limit"):
+        cache.enforce_budget(63 * MIB)
+    assert len(list(used.iterdir())) == 2
+
+
 def test_mirror_redirects_are_not_followed(tmp_path: Path, server: tuple[str, dict[str, Any]]) -> None:
     url, state = server
     state["/m"] = (302, {"Location": "/internal"}, b"")
@@ -219,7 +268,9 @@ def test_private_ca_is_added_to_the_public_ones(tmp_path: Path, monkeypatch: pyt
     options: list[dict[str, Any]] = []
     monkeypatch.setattr(shard_cache.httpx, "Client", lambda **kwargs: options.append(kwargs))
     shard_cache._download_client("https://huggingface.co/x", str(pem), httpx.Timeout(1.0))
-    assert options[0]["follow_redirects"] is True and "verify" not in options[0]
+    shard_cache._download_client("https://mirror.example/x", str(pem), httpx.Timeout(1.0))
+    assert [o["follow_redirects"] for o in options] == [True, False]
+    assert all(len(o["verify"].get_ca_certs()) == public + 1 for o in options)
 
 
 # --- planner and architectures (#16, #24, #29) ----------------------------
@@ -303,3 +354,27 @@ def test_bad_metric_types_do_not_break_the_report_or_reach_csv_as_formulas() -> 
     rows = list(csv.reader(io.StringIO(report["results_csv"])))
     assert not any(cell.startswith("=") for row in rows for cell in row)
     assert rows[2][3] == "2.0" and rows[2][6] == "-0.5"
+
+
+def test_huge_integers_and_tracker_counts_do_not_break_the_report() -> None:
+    huge = json.loads("1" + "0" * 400)
+    markup = "<img src=x onerror=alert(1)>"
+    report = generate_study_report(
+        study_status={"title": "t", "model_repo": "m", "verified_tasks": markup, "total_tasks": markup, "receipts": markup},
+        task_records=[
+            {"task_id": "eval:stock:b0:p1", "metrics": {"is_terminal": True, "perplexity": huge}},
+            {"task_id": "reload", "stage": "reload_verify", "metrics": {"generation_eval": {"harmful_refusal": {"arditi_refusal_rate": huge}}}},
+        ],
+        distill_meta={"m": {"layer_norms": [huge]}},
+        tournament_result={"standings": [{"method": "a", "score": huge, "metrics": {"perplexity": huge}}]},
+    )
+    assert "<img" not in report["report_html"]
+
+
+@pytest.mark.parametrize("name", ["CON", "nul", "com1", "Aux.x"])
+def test_names_reserved_by_windows_are_refused(name: str) -> None:
+    with pytest.raises(ValueError, match="filename"):
+        ShardSpec(filename=f"{name}.safetensors", size_bytes=1, sha256="a" * 64)
+    with pytest.raises(ValueError, match="unsafe"):
+        require_path_component(name, "revision")
+    assert require_path_component(f"{name.replace('.', '')}sole", "revision")

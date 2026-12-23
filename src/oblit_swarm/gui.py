@@ -26,7 +26,7 @@ from oblit_swarm.prompts import list_dataset_sources
 from oblit_swarm.research_flows import REPORT_HEADERS
 from oblit_swarm.resources import ResourceLimits, detect_host_capabilities, verify_partial_gpu_limit
 from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, save_oblit, sign_study, verify_study
-from oblit_swarm.worker import SwarmWorker, load_host_id
+from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import STUDY_PRESETS, TOURNEY_METHODS, WORKFLOW_DEFINITIONS
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -176,7 +176,7 @@ class DesktopController:
                 state_dir=self.state_dir / "worker",
                 limits=limits,
                 display_name=display_name,
-                host_id=host_id or load_host_id(self.state_dir.parent / "host-id"),
+                host_id=host_id,
                 local_source_dir=Path(local_source_dir) if local_source_dir else None,
                 export_root=Path(export_dir) if export_dir else None,
                 ca_cert=self.ca_cert,

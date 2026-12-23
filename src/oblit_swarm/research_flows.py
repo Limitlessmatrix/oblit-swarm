@@ -687,9 +687,13 @@ def _svg_bar_chart(title: str, items: list[tuple[str, float]], *, max_val: float
 
 def _num(value: Any, default: float = 0.0) -> float:
     """Return a finite number from participant data, else default, so one bad value cannot break a report."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # JSON integers have no size limit
+        return default
+    return number if math.isfinite(number) else default
 
 
 def _csv_cell(value: Any) -> Any:
@@ -705,7 +709,8 @@ def _cell(value: Any) -> str:
 
 
 def _rate(value: Any) -> str:
-    return f"{value:.4f}" if isinstance(value, (int, float)) else _cell(value)
+    number = _num(value, math.nan)
+    return _cell(value) if math.isnan(number) else f"{number:.4f}"
 
 
 def generate_study_report(
@@ -862,7 +867,7 @@ def generate_study_report(
 table{{width:100%;border-collapse:collapse;margin:12px 0}}th,td{{border-bottom:1px solid #30363d;padding:6px 8px;text-align:left}}
 code{{background:#161b22;padding:2px 5px;border-radius:4px}}</style></head>
 <body><h1>{html_lib.escape(str(study_status.get('title', 'OBLITERATUS Swarm Report')))}</h1>
-<p>Model: <code>{html_lib.escape(model_name)}</code> | Workflow: <code>{html_lib.escape(str(study_status.get('workflow_kind')))}</code> | Tasks: {study_status.get('verified_tasks')}/{study_status.get('total_tasks')} | Receipts: {study_status.get('receipts')}</p>
+<p>Model: <code>{html_lib.escape(model_name)}</code> | Workflow: <code>{html_lib.escape(str(study_status.get('workflow_kind')))}</code> | Tasks: {_cell(study_status.get('verified_tasks'))}/{_cell(study_status.get('total_tasks'))} | Receipts: {_cell(study_status.get('receipts'))}</p>
 <p>Baseline harmless perplexity: <strong>{baseline_metrics['perplexity']}</strong> | Baseline refusal rate: <strong>{baseline_metrics['refusal_rate']}</strong></p>
 {charts_html}
 <h2>Results</h2>

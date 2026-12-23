@@ -34,15 +34,27 @@ from oblit_swarm.stage import load_local_tokenizer
 from oblit_swarm.store import RECEIPT_SIG_DOMAIN, WORKER_REQUEST_SIG_DOMAIN
 
 
-def load_host_id(path: Path) -> str:
-    """Return this machine's random host id. It is public, so it must not reveal the host name."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def load_host_id(state_dir: Path) -> str:
+    """Return this machine's random host id. It is public, so it must not reveal the host name.
+
+    It is kept in the home folder so that all workers of a user share it, wherever their state is.
+    Without a writable home folder, as in some containers, it is kept in state_dir.
+    """
+
+    def load(folder: Path) -> str:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "host-id"
+        try:
+            with path.open("x", encoding="utf-8") as f:
+                f.write(uuid.uuid4().hex)
+        except FileExistsError:
+            pass
+        return path.read_text(encoding="utf-8").strip() or uuid.uuid4().hex
+
     try:
-        with path.open("x", encoding="utf-8") as f:
-            f.write(uuid.uuid4().hex)
-    except FileExistsError:
-        pass
-    return path.read_text(encoding="utf-8").strip() or uuid.uuid4().hex
+        return load(Path.home() / ".oblit-swarm")
+    except (OSError, RuntimeError):  # RuntimeError: there is no home folder
+        return load(state_dir)
 
 
 class _CappedStream(httpx.SyncByteStream):
@@ -87,7 +99,7 @@ class SwarmWorker:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.keypair = KeyPair.load_or_create(self.state_dir / "device.key")
         self.worker_id = self.keypair.public_hex[:16]
-        self.host_id = host_id or load_host_id(self.state_dir.parent / "host-id")
+        self.host_id = host_id or load_host_id(self.state_dir)
         self.display_name = display_name or f"worker-{self.worker_id[:8]}"
         self.limits = limits or ResourceLimits()
         self.local_source_dir = Path(local_source_dir) if local_source_dir else None
@@ -209,7 +221,10 @@ class SwarmWorker:
             self._tokenizer = load_local_tokenizer(self._tokenizer_dir)
             # Without a tokenizer, prompts become word hashes. That only makes sense for local test models.
             if self._tokenizer is None and self.study.spec.model.revision != "local":
-                raise RuntimeError(f"no tokenizer files found for {self.study.spec.model.repo}; results would be meaningless")
+                raise RuntimeError(
+                    f"no tokenizer files found for {self.study.spec.model.repo}; results would be meaningless. "
+                    "Put the tokenizer files next to the model, or use revision 'local' for a test model."
+                )
             self._tokenizer_loaded = True
         return self._tokenizer_dir, self._tokenizer
 
@@ -333,12 +348,7 @@ class SwarmWorker:
                 self._status["accepted_receipts"].append(
                     {"task_id": task_id, "receipt_id": receipt["receipt_id"], "output_digest": output_digest, "settled": receipt["settled"]}
                 )
-                self._status["state"] = "idle"
-                self._status["current_task"] = None
-                self._status["progress_pct"] = 100.0
-                self._status["last_error"] = None
-                self._status["stage_note"] = f"completed {task_id}"
-                self._save_state()
+            self._update_status(state="idle", current_task=None, progress_pct=100.0, last_error=None, stage_note=f"completed {task_id}")
             return receipt
         except Exception as exc:
             try:

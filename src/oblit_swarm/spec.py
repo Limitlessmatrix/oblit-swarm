@@ -19,9 +19,10 @@ ROUTING_SIG_DOMAIN = "oblit.study.v1.routing"
 
 # Manifests are untrusted input: anyone can sign one. These values become path components on
 # participant machines, so they must never contain separators, drive letters, or "..".
-_SHARD_FILENAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,200}\.(?:safetensors|gguf)")
+_NOT_A_DEVICE = r"(?!(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$))"  # names that Windows reserves
+_SHARD_FILENAME_RE = re.compile(_NOT_A_DEVICE + r"[A-Za-z0-9_][A-Za-z0-9._-]{0,200}\.(?:safetensors|gguf)")
 _REPO_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?")
-_PATH_COMPONENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_PATH_COMPONENT_RE = re.compile(_NOT_A_DEVICE + r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -89,7 +90,7 @@ class ModelSpec(BaseModel):
     @classmethod
     def _validate_repo(cls, v: str) -> str:
         if not _REPO_RE.fullmatch(v):
-            raise ValueError(f"model repo must look like 'org/model': {v!r}")
+            raise ValueError(f"model repo must look like 'org/model' or 'model': {v!r}")
         return v
 
     @field_validator("revision")

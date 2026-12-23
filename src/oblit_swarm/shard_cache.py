@@ -44,9 +44,7 @@ def tls_context(ca_cert: str | bool) -> ssl.SSLContext | bool:
 def _download_client(url: str, ca_cert: str | bool, timeout: httpx.Timeout) -> httpx.Client:
     """Hugging Face redirects to its storage hosts. Other hosts must serve files themselves, so that a
     mirror cannot send participants to addresses that are not in the study."""
-    if _is_hugging_face(url):
-        return httpx.Client(timeout=timeout, follow_redirects=True)
-    return httpx.Client(timeout=timeout, follow_redirects=False, verify=tls_context(ca_cert))
+    return httpx.Client(timeout=timeout, follow_redirects=_is_hugging_face(url), verify=tls_context(ca_cert))
 
 
 def _auth_headers(url: str, hf_token: str | None) -> dict[str, str]:
@@ -63,6 +61,7 @@ class ShardCache:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max(64 * 1024 * 1024, int(max_bytes))
+        self._tokenizers_in_use: set[Path] = set()
 
     def set_max_bytes(self, max_bytes: int) -> None:
         self.max_bytes = max(64 * 1024 * 1024, int(max_bytes))
@@ -86,6 +85,7 @@ class ShardCache:
         """Fetch and cache the model's tokenizer files from local_source_dir, mirrors, or HF Hub."""
         tok_dir = self._model_dir(study) / "tokenizer"
         tok_dir.mkdir(parents=True, exist_ok=True)
+        self._tokenizers_in_use.add(tok_dir)
         if any((tok_dir / fn).is_file() for fn in ("tokenizer.json", "tokenizer.model", "vocab.json")):
             return tok_dir
 
@@ -132,27 +132,30 @@ class ShardCache:
         return sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
 
     def enforce_budget(self, incoming_bytes: int, *, protected: set[Path] | None = None) -> None:
-        """Evict least-recently-used shards until total_bytes + incoming_bytes <= max_bytes.
+        """Evict least-recently-used shards and tokenizers until total_bytes + incoming_bytes <= max_bytes.
 
         Raises OSError if incoming_bytes still do not fit, so that disk_gb is a hard limit for the cache.
         """
         protected = protected or set()
-        files = [p for p in self.root.rglob("*") if p.is_file() and p.suffix in (".safetensors", ".gguf", ".part")]
         total = self.total_bytes()
         if total + incoming_bytes <= self.max_bytes:
             return
-        files.sort(key=lambda p: p.stat().st_atime)
-        for p in files:
+        groups = [[p] for p in self.root.rglob("*") if p.is_file() and p.suffix in (".safetensors", ".gguf", ".part") and p not in protected]
+        # Tokenizer files only work together, so a tokenizer is evicted whole, and never while it is in use.
+        for tok_dir in self.root.glob("*/tokenizer"):
+            if tok_dir not in self._tokenizers_in_use:
+                groups.append([p for p in tok_dir.iterdir() if p.is_file()])
+        groups.sort(key=lambda files: max((p.stat().st_atime for p in files), default=0.0))
+        for files in groups:
             if total + incoming_bytes <= self.max_bytes:
                 break
-            if p in protected:
-                continue
-            sz = p.stat().st_size
-            try:
-                p.unlink()
-                total -= sz
-            except OSError:
-                pass
+            for p in files:
+                sz = p.stat().st_size
+                try:
+                    p.unlink()
+                    total -= sz
+                except OSError:
+                    pass
         if incoming_bytes and total + incoming_bytes > self.max_bytes:
             raise OSError(
                 f"disk limit: this task needs {(total + incoming_bytes) / 1024**3:.2f} GB in the shard cache, "
