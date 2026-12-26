@@ -277,7 +277,10 @@ def _cmd_join(args: argparse.Namespace) -> int:
     trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
     print(describe_study(study, trusted=bool(trusted)), file=sys.stderr)
-    if not trusted and not args.yes and sys.stdin.isatty():
+    if not trusted and not args.yes:
+        if not sys.stdin.isatty():
+            print("Joining an unknown signer without a terminal requires --yes or --trusted-org-pubkey.", file=sys.stderr)
+            return 1
         if input("Join this study? [y/N] ").strip().lower() not in ("y", "yes"):
             return 1
     limits = ResourceLimits(

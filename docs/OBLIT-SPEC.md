@@ -130,7 +130,7 @@ States: `blocked`, `pending`, `leased`, `verified`, `disputed`, `failed`.
 - `leased -> verified`: `witness_count` agreeing receipts exist (tensor-by-tensor `safetensors.safe_open` float64 cosine/L2 check, structural check for `*_json` metadata tensors). Triggers Bayesian wave spawning (if applicable) and dependent promotion.
 - `leased -> disputed`: witness outputs disagree outside tolerance; opens one tie-breaker witness slot at a time until `witness_count` receipts agree.
 - `disputed -> failed`: still no agreement after 3 tie-breakers. The study becomes `failed`, no more tasks are handed out, and workers stop. A late receipt that brings agreement still settles the task.
-- `failed -> pending`: the operator runs `oblit retry-failed <study_id> --data-dir <dir>`. The old receipts stay in the database but no longer count.
+- `failed -> pending`: the operator runs `oblit retry-failed <study_id> --data-dir <dir>`. The old receipts stay in the database but no longer count. Every lease for the failed attempt is permanently invalidated for receipt submission and upload, including after a coordinator restart. Late receipts remain eligible until an explicit retry.
 
 ### 5.2 Cross-Architecture Precision
 

@@ -57,6 +57,8 @@ class CoordinatorStore:
                 con.execute("ALTER TABLE studies ADD COLUMN org_pubkey TEXT")
             if "upload_digest" not in {r["name"] for r in con.execute("PRAGMA table_info(leases)").fetchall()}:
                 con.execute("ALTER TABLE leases ADD COLUMN upload_digest TEXT")
+            if "receipts_invalidated" not in {r["name"] for r in con.execute("PRAGMA table_info(leases)").fetchall()}:
+                con.execute("ALTER TABLE leases ADD COLUMN receipts_invalidated INTEGER NOT NULL DEFAULT 0")
 
     def register_study(
         self,
@@ -383,6 +385,9 @@ class CoordinatorStore:
             if lease is None:
                 con.execute("ROLLBACK")
                 raise KeyError(f"unknown lease: {lease_id}")
+            if lease["receipts_invalidated"]:
+                con.execute("ROLLBACK")
+                raise ValueError("lease belongs to an attempt invalidated by an explicit retry")
             worker = con.execute("SELECT * FROM workers WHERE worker_id=?", (lease["worker_id"],)).fetchone()
             if worker is None or worker["pubkey"] != worker_pubkey:
                 con.execute("ROLLBACK")
@@ -533,7 +538,10 @@ class CoordinatorStore:
             ]
             for task_id in failed:
                 con.execute("UPDATE receipts SET accepted=0 WHERE study_id=? AND task_id=?", (study_id, task_id))
-                con.execute("UPDATE leases SET active=0 WHERE study_id=? AND task_id=?", (study_id, task_id))
+                con.execute(
+                    "UPDATE leases SET active=0, receipts_invalidated=1 WHERE study_id=? AND task_id=?",
+                    (study_id, task_id),
+                )
                 con.execute(
                     "UPDATE tasks SET status='pending', updated_at=? WHERE study_id=? AND task_id=?", (now, study_id, task_id)
                 )
@@ -545,16 +553,18 @@ class CoordinatorStore:
         """Reserve the one output a lease may upload; repeating the same upload is allowed."""
         with self._connect() as con:
             cur = con.execute(
-                "UPDATE leases SET upload_digest=? WHERE lease_id=? AND (upload_digest IS NULL OR upload_digest=?)",
+                """UPDATE leases SET upload_digest=? WHERE lease_id=? AND receipts_invalidated=0
+                   AND (upload_digest IS NULL OR upload_digest=?)""",
                 (digest, lease_id, digest),
             )
         if cur.rowcount == 0:
-            raise ValueError("this lease already uploaded a different output")
+            raise ValueError("this lease was invalidated by a retry or already uploaded a different output")
 
     def get_lease_pubkey(self, lease_id: str) -> str:
         with self._connect() as con:
             row = con.execute(
-                "SELECT w.pubkey FROM leases l JOIN workers w ON w.worker_id=l.worker_id WHERE l.lease_id=?", (lease_id,)
+                """SELECT w.pubkey FROM leases l JOIN workers w ON w.worker_id=l.worker_id
+                   WHERE l.lease_id=? AND l.receipts_invalidated=0""", (lease_id,)
             ).fetchone()
         if row is None:
             raise KeyError(f"unknown lease: {lease_id}")

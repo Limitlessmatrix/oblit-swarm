@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS leases (
     progress_pct REAL NOT NULL DEFAULT 0.0,
     stage_note TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1,
-    upload_digest TEXT
+    upload_digest TEXT,
+    receipts_invalidated INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS receipts (

@@ -13,7 +13,8 @@ from typing import Any
 import httpx
 
 from oblit_swarm.crypto import KeyPair, sha256_bytes
-from oblit_swarm.dag import _eval_prompts_list, build_task_dag
+from oblit_swarm.dag import _eval_prompts_list, build_bayesian_trial_tasks, build_task_dag
+from oblit_swarm.research_flows import KERNEL_SPACE
 from oblit_swarm.resources import ComputePacer, ResourceLimits, apply_runtime_limits, detect_host_capabilities
 from oblit_swarm.science import (
     run_ablation_partition,
@@ -404,30 +405,54 @@ class SwarmWorker:
         task_id = assignment["task_id"]
         expected = self._static_tasks.get(task_id)
         bayesian = spec.workflow.kind == "bayesian"
+        if expected is None and bayesian:
+            expected = self._dynamic_bayesian_task(assignment)
         if expected is not None:
-            fields = set(expected)
             if bayesian and expected["stage"] in ("bayesian_select", "export", "reload_verify"):
-                fields.discard("payload")  # grows with every wave; these stages take no prompts except below
-                known = {p["text"] for p in _eval_prompts_list(self.study)}
-                if any(p["text"] not in known for p in assignment["payload"].get("prompts", [])):
-                    raise ValueError(f"assignment {task_id} has prompts that are not in the signed study")
-            for key in sorted(fields):
+                # Only trial bookkeeping grows with later waves. Prompts and all other
+                # immutable fields must still match the signed study in full.
+                mutable = {"trial_params", "eval_tasks", "edit_tasks", "waves_spawned", "trials_spawned"}
+                payload = assignment["payload"]
+                expected = {**expected, "payload": {
+                    k: payload.get(k) if k in mutable else v for k, v in expected["payload"].items()
+                }}
+            for key in sorted(expected):
                 if assignment.get(key) != expected[key]:
                     raise ValueError(f"assignment {task_id} does not match the signed study: {key}")
             return
-        # Later Bayesian waves are created while the study runs, so only their shape can be checked.
-        payload = assignment["payload"]
-        part = next((p for p in spec.model.partitions if p.index == assignment.get("partition_index")), None)
-        known = {p["text"] for p in _eval_prompts_list(self.study)}
+        raise ValueError(f"assignment {task_id} is not part of the signed study")
+
+    def _dynamic_bayesian_task(self, assignment: dict[str, Any]) -> dict[str, Any] | None:
+        """Rebuild a later trial from signed configuration and bounded kernel parameters."""
+        wf = self.study.spec.workflow
+        config = wf.bayesian_config or {}
+        n_trials = max(2, int(config.get("n_trials", 4)))
+        wave_size = max(1, min(n_trials, int(config.get("wave_size", 2))))
+        payload = assignment.get("payload", {})
+        trial = payload.get("trial_index")
+        params = payload.get("kernel_params")
         if (
-            not bayesian
-            or part is None
-            or assignment["stage"] not in ("edit", "evaluate")
-            or list(assignment["shards"]) != list(part.shards)
-            or (payload.get("first_layer"), payload.get("end_layer")) != (part.first_layer, part.end_layer)
-            or any(p["text"] not in known for p in payload.get("prompts", []))
+            type(trial) is not int or not wave_size <= trial < n_trials
+            or not isinstance(params, dict) or params.keys() != KERNEL_SPACE.keys()
         ):
-            raise ValueError(f"assignment {task_id} is not part of the signed study")
+            return None
+        for key, (lo, hi) in KERNEL_SPACE.items():
+            value = params[key]
+            if type(value) not in (int, float) or not lo <= value <= hi:
+                return None
+        batch_size = wf.prompt_batch_size
+        prompts = _eval_prompts_list(self.study)
+        last_partition = self.study.spec.model.partitions[-1].index
+        stocks = {b: f"eval:stock:b{b}:p{last_partition}" for b in range(max(1, (len(prompts) + batch_size - 1) // batch_size))}
+        tasks, _, _ = build_bayesian_trial_tasks(
+            self.study, trial_index=trial, wave_index=trial // wave_size, kernel_params=params,
+            distill_task_id="distill:bayesian", stock_terminal_ids=stocks,
+        )
+        for task in tasks:
+            if task.task_id == assignment["task_id"]:
+                keys = ("stage", "method", "batch_index", "partition_index", "shards", "payload")
+                return json.loads(json.dumps({key: getattr(task, key) for key in keys}))
+        return None
 
     def _download_blob(self, client: httpx.Client, digest: str) -> bytes:
         resp = client.get(f"{self._tracker_url()}/v1/blobs/{digest}")
